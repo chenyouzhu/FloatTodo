@@ -14,6 +14,8 @@ struct RowView: View {
     let grouped: Bool
     let store: TodoStore
     let ui: UIState
+    /// 现在几点（到期时间的显示跟着它变）。
+    let now: Date
     @Binding var dragging: UUID?
 
     @State private var editing = false
@@ -38,8 +40,19 @@ struct RowView: View {
             .help(item.done ? "标记为未完成" : "标记为完成")
             .accessibilityLabel(item.done ? "标记为未完成" : "标记为完成")
 
-            titleView
-                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 1) {
+                titleView
+                if let due = item.due {
+                    Button { showDueMenu() } label: {
+                        DueLabel(due: due, now: now, done: item.done)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(item.done)
+                    .help(item.done ? "" : "到期时间，点击更改")
+                }
+            }
+            .padding(.top, 1)
 
             status
                 .frame(minWidth: 40, minHeight: 18, alignment: .trailing)
@@ -172,6 +185,11 @@ struct RowView: View {
                         withAnimation(.easeInOut(duration: 0.18)) { store.setCategory(item.id, id) }
                     }, manage: { ui.editCategories = true }))
                 }
+                iconButton(item.due == nil ? "calendar" : "calendar.badge.clock",
+                           tint: item.due.map { DueStyle.color($0.state(now)) },
+                           help: item.due.map { "到期：\($0.label(now: now))，点击更改" } ?? "定一个到期时间") {
+                    showDueMenu()
+                }
             }
             iconButton("repeat", tint: item.daily ? Color.accentColor : nil,
                        help: item.daily ? "取消每天重复" : "设为每天重复") {
@@ -213,6 +231,11 @@ struct RowView: View {
                     withAnimation { store.setCategory(item.id, id) }
                 }, manage: { ui.editCategories = true })
             }
+            Menu("到期时间") {
+                DueChoices(current: item.due, choose: { due in
+                    withAnimation { store.setDue(item.id, due) }
+                }, custom: { editDue() })
+            }
         }
         Button(item.daily ? "取消每天重复" : "设为每天重复") { store.setDaily(item.id, !item.daily) }
         Divider()
@@ -221,6 +244,18 @@ struct RowView: View {
         Button("下移") { withAnimation { store.moveDown(item.id, grouped: grouped) } }
         Divider()
         Button("删除", role: .destructive) { withAnimation { store.delete(item.id) } }
+    }
+
+    private func showDueMenu() {
+        PopupMenu.show(PopupMenu.dueItems(current: item.due, now: Date(), choose: { due in
+            withAnimation(.easeInOut(duration: 0.18)) { store.setDue(item.id, due) }
+        }, custom: { editDue() }))
+    }
+
+    /// 在这一行下面打开改日期和时间的小卡片。
+    private func editDue() {
+        if item.due == nil { store.setDue(item.id, DueDate(Date())) }
+        withAnimation(.easeInOut(duration: 0.18)) { ui.dueEditing = .item(item.id) }
     }
 
     private func beginEdit() {

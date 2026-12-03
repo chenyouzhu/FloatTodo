@@ -44,8 +44,11 @@ final class FloatingPanel: NSPanel {
         orderFrontRegardless()
     }
 
+    /// 按 Esc 时做什么（不给就只是交还键盘）。
+    var onCancel: (() -> Void)?
+
     override func cancelOperation(_ sender: Any?) {
-        releaseKey()
+        if let onCancel { onCancel() } else { releaseKey() }
     }
 
     // 应用不在前台时主菜单的快捷键不一定生效，这里兜底处理输入框里的 ⌘X/C/V/A/Z。

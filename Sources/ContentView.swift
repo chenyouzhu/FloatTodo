@@ -18,6 +18,26 @@ final class UIState: ObservableObject {
     var releaseKey: () -> Void = {}
     var caretToEnd: () -> Void = {}
     var editServers: () -> Void = {}
+    var openSummary: () -> Void = {}
+    var openHotKeySettings: () -> Void = {}
+    var toggleDueSound: () -> Void = {}
+
+    // 到期时间
+    /// 现在几点。每分钟、以及有待办到点时更新一次，「今天」「已过期」这些显示跟着它变。
+    @Published var now = Date()
+    /// 下一条新待办的到期时间。
+    @Published var draftDue: DueDate?
+    /// 正在给哪一条改到期的日期和时间。
+    @Published var dueEditing: DueTarget?
+    /// 有待办到点了：每次加一，浮窗边框跟着闪。
+    @Published var dueFlash = 0
+    @Published var dueSound = true
+
+    // 全局快捷键
+    /// 每次加一，光标就进到输入栏。
+    @Published var focusAdd = 0
+    /// 当前的快捷键写法（比如 ⌃⌥⌘T）；没有设就是空的。
+    @Published var hotKeyLabel = ""
 
     // 待办的类型和紧急标记
     /// 只看哪一部分待办。
@@ -37,11 +57,14 @@ final class UIState: ObservableObject {
         case .all:
             draftCategory = nil
             draftUrgent = false
+            draftDue = nil
         case .category(let id):
             draftCategory = id
             draftUrgent = false
         case .urgent:
             draftUrgent = true
+        case .due:
+            draftDue = DueDate(Date())
         }
     }
 
@@ -67,6 +90,7 @@ struct ContentView: View {
     @State private var newTitle = ""
     @State private var dragging: UUID?
     @State private var flashOpacity = 0.0
+    @State private var flashColor = Color.green
     @FocusState private var addFocused: Bool
 
     var body: some View {
@@ -75,19 +99,39 @@ struct ContentView: View {
             if !ui.collapsed {
                 progressLine
                 list
+                if ui.dueEditing == .draft {
+                    DueEditor(due: $ui.draftDue) { ui.dueEditing = nil }
+                }
                 addField
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .overlay(
-            // 有 AI 对话结束（或卡住等你）时，浮窗边框闪几下。
+            // 有 AI 对话结束（或卡住等你）、或者有待办到点时，浮窗边框闪几下。
             RoundedRectangle(cornerRadius: Layout.corner)
-                .strokeBorder(ai.latestAlert?.alert?.color ?? .green, lineWidth: 2)
+                .strokeBorder(flashColor, lineWidth: 2)
                 .opacity(flashOpacity)
                 .allowsHitTesting(false)
         )
-        .onChange(of: ai.flash) { _, _ in pulseBorder() }
+        .onChange(of: ai.flash) { _, _ in
+            flashColor = ai.latestAlert?.alert?.color ?? .green
+            pulseBorder()
+        }
+        .onChange(of: ui.dueFlash) { _, _ in
+            flashColor = DueStyle.color(.today)
+            pulseBorder()
+        }
+        .onChange(of: ui.focusAdd) { _, _ in
+            // 全局快捷键：光标进到输入栏。
+            DispatchQueue.main.async { addFocused = true }
+        }
         .onChange(of: store.categories) { _, categories in ui.dropMissingCategories(categories) }
+        .onChange(of: store.items) { _, items in
+            // 正在改到期时间的那一条被删掉或勾掉了，就把小卡片收起来。
+            if case .item(let id) = ui.dueEditing, !items.contains(where: { $0.id == id && !$0.done }) {
+                ui.dueEditing = nil
+            }
+        }
         .onExitCommand { ui.releaseKey() }
     }
 
@@ -181,8 +225,9 @@ struct ContentView: View {
     private var todos: some View {
         let pending = store.pending(filter: ui.filter)
         let finished = store.finished(filter: ui.filter)
-        // 按类型分组：只看某一个类型时不用再分；一条归了类的都没有时也不用。
-        let showGroups = groupByCategory && !filteringByCategory
+        // 按类型分组：只看某一个类型时不用再分；一条归了类的都没有时也不用；
+        // 只看「到期」时按到期的先后排成一列，也不分组。
+        let showGroups = groupByCategory && !filteringByCategory && ui.filter != .due
             && pending.contains { store.category($0.category) != nil }
 
         if !store.items.isEmpty || ui.filter != .all || ui.editCategories {
@@ -204,7 +249,7 @@ struct ContentView: View {
             }
         }
         if pending.isEmpty && finished.isEmpty && ui.filter != .all {
-            Text(ui.filter == .urgent ? "没有紧急的待办" : "这个类型下没有待办")
+            Text(emptyText)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -219,9 +264,24 @@ struct ContentView: View {
         }
     }
 
+    private var emptyText: String {
+        switch ui.filter {
+        case .urgent: return "没有紧急的待办"
+        case .due: return "没有今天到期或已经过期的待办"
+        default: return "这个类型下没有待办"
+        }
+    }
+
+    @ViewBuilder
     private func row(_ item: TodoItem, showTag: Bool, grouped: Bool) -> some View {
         RowView(item: item, category: store.category(item.category), showTag: showTag, grouped: grouped,
-                store: store, ui: ui, dragging: $dragging)
+                store: store, ui: ui, now: ui.now, dragging: $dragging)
+        if ui.dueEditing == .item(item.id) {
+            DueEditor(due: Binding(get: { store.items.first { $0.id == item.id }?.due },
+                                   set: { store.setDue(item.id, $0) })) {
+                withAnimation(.easeInOut(duration: 0.18)) { ui.dueEditing = nil }
+            }
+        }
     }
 
     private func sectionLabel(_ text: String) -> some View {
@@ -274,7 +334,37 @@ struct ContentView: View {
                 .font(.system(size: 13))
                 .focused($addFocused)
                 .onSubmit { submit() }
-                .help("开头或结尾写「#类型名」直接归类，写「!!」标为紧急")
+                .help("开头或结尾写「#类型名」直接归类，写「!!」标为紧急，写「@明天」「@周五 15:00」定到期时间")
+
+            Button {
+                PopupMenu.show(PopupMenu.dueItems(current: ui.draftDue, now: Date(), choose: { due in
+                    ui.draftDue = due
+                    if due == nil, ui.dueEditing == .draft { ui.dueEditing = nil }
+                }, custom: {
+                    if ui.draftDue == nil { ui.draftDue = DueDate(Date()) }
+                    ui.dueEditing = .draft
+                }))
+            } label: {
+                HStack(spacing: 3) {
+                    if let due = ui.draftDue {
+                        Image(systemName: DueStyle.symbol(due))
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(due.label(now: ui.now))
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                    } else {
+                        Image(systemName: "calendar")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                }
+                .foregroundStyle(ui.draftDue == nil ? AnyShapeStyle(.tertiary) : AnyShapeStyle(DueStyle.color(.today)))
+                .frame(minWidth: 18, minHeight: 18)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .help(ui.draftDue.map { "新待办的到期时间：\($0.label(now: ui.now))，点击更改" } ?? "给新待办定一个到期时间")
+            .accessibilityLabel("新待办的到期时间")
 
             Button {
                 ui.draftUrgent.toggle()
@@ -297,13 +387,16 @@ struct ContentView: View {
     }
 
     private func submit() {
-        let added = store.add(newTitle, category: draftCategory?.id, urgent: ui.draftUrgent)
+        let added = store.add(newTitle, category: draftCategory?.id, urgent: ui.draftUrgent, due: ui.draftDue)
         newTitle = ""
         addFocused = true
         guard let added else { return }
         // 新加的这条在当前筛选下看不到的话，回到「全部」，免得以为没加上。
         if !store.matches(added, ui.filter) { ui.filter = .all }
         if ui.filter != .urgent { ui.draftUrgent = false }
+        // 到期时间和小旗一样只管一条；正在只看「到期」时，下一条还是默认今天。
+        if ui.dueEditing == .draft { ui.dueEditing = nil }
+        ui.draftDue = ui.filter == .due ? DueDate(Date()) : nil
     }
 }
 
@@ -319,6 +412,10 @@ struct HeaderView: View {
 
     /// 收起时，没看过的 AI 提醒优先显示在标题上。
     private var collapsedAlert: AIRow? { ui.collapsed && ai.isVisible ? ai.latestAlert : nil }
+    /// 收起时，已经过期的待办排在其它事情前面显示。
+    private var collapsedOverdue: TodoItem? {
+        ui.collapsed && collapsedAlert == nil ? store.overdue(ui.now).first : nil
+    }
     private var plannerItems: [PlannerItem] { planner.isVisible ? planner.items : [] }
     private var totalCount: Int { store.items.count + plannerItems.count }
     private var doneCount: Int { store.doneCount + plannerItems.filter { $0.completed }.count }
@@ -327,7 +424,8 @@ struct HeaderView: View {
         HStack(spacing: 6) {
             Text(title)
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(collapsedAlert?.alert?.color ?? Color.primary)
+                .foregroundStyle(collapsedAlert?.alert?.color
+                                 ?? (collapsedOverdue == nil ? Color.primary : DueStyle.color(.overdue)))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .allowsHitTesting(false)
@@ -354,7 +452,10 @@ struct HeaderView: View {
                     if ui.collapsed { ui.toggleCollapsed() }
                     ui.editCategories.toggle()
                 }
+                Toggle("待办到点时响一声", isOn: Binding(get: { ui.dueSound }, set: { _ in ui.toggleDueSound() }))
+                Button("每周小结…") { ui.openSummary() }
                 Divider()
+                Button(ui.hotKeyLabel.isEmpty ? "全局快捷键…" : "全局快捷键（\(ui.hotKeyLabel)）…") { ui.openHotKeySettings() }
                 Toggle("始终置顶", isOn: Binding(get: { ui.pinned }, set: { _ in ui.togglePinned() }))
                 Toggle("开机自动启动", isOn: Binding(get: { ui.launchAtLogin }, set: { _ in ui.toggleLaunchAtLogin() }))
                 if TimePlannerSource.isInstalled {
@@ -392,6 +493,7 @@ struct HeaderView: View {
         if let alert = collapsedAlert, let kind = alert.alert {
             return "\(alert.tool.displayName) \(kind.word)：\(alert.title)"
         }
+        if let late = collapsedOverdue { return "已过期：\(late.title)" }
         if ui.collapsed {
             if let next = plannerItems.first(where: { !$0.completed }) {
                 return next.timeLabel == "全天" ? next.title : "\(next.timeLabel) \(next.title)"

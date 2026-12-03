@@ -28,6 +28,10 @@ final class UITest {
             return field.convert(NSPoint(x: field.bounds.midX, y: field.bounds.midY), to: nil)
         }
 
+        step("准备") {
+            // 上一次自测如果半路中断，可能留在收起的状态。
+            if self.controller.isCollapsed { self.controller.setCollapsedForTest(false) }
+        }
         step("启动后不抢键盘焦点") {
             self.check(self.panel.isVisible && !self.panel.isKeyWindow, "浮窗可见，且没有抢走键盘焦点")
         }
@@ -103,11 +107,94 @@ final class UITest {
             self.type("p1")
             self.key(36, "\r")
         }
-        step("结束") {
+        step("按 Esc 交还键盘") {
             let last = self.store.items.last
             self.check(last?.title == "p1" && last?.urgent == false && last?.category == nil,
                        "小旗只管一条，下一条恢复普通：\(last?.title ?? "-") \(last?.urgent ?? false)")
             self.key(53, "\u{1b}")
+        }
+
+        // 全局快捷键：这里不真的按键盘，直接调用按下快捷键时走的那段逻辑。
+        step("按全局快捷键") {
+            self.check(!self.panel.isKeyWindow, "按快捷键之前，浮窗没有键盘焦点")
+            self.controller.hotKeyPressed()
+        }
+        step("叫出来以后直接打字") {
+            self.check(self.panel.isKeyWindow && self.panel.firstResponder is NSTextView, "按快捷键后光标直接在输入栏里")
+            self.type("hk1 @明天")
+            self.key(36, "\r")
+        }
+        step("再按一次快捷键") {
+            let last = self.store.items.last
+            self.check(last?.title == "hk1" && last?.due == DueDate(Date()).adding(days: 1),
+                       "打字、回车加上了一条，「@明天」成了到期时间：\(last?.title ?? "-") \(last?.due?.string ?? "-")")
+            self.controller.hotKeyPressed()
+        }
+        step("先把浮窗收起") {
+            self.check(!self.panel.isKeyWindow && self.panel.isVisible && !self.controller.isCollapsed,
+                       "再按一次：键盘交还，浮窗还是原来的样子")
+            self.controller.setCollapsedForTest(true)
+        }
+        step("收起时按快捷键") {
+            self.check(self.controller.isCollapsed, "浮窗收起了")
+            self.controller.hotKeyPressed()
+        }
+        step("展开后打字") {
+            self.check(!self.controller.isCollapsed && self.panel.isKeyWindow && self.panel.firstResponder is NSTextView,
+                       "收起时按快捷键：自动展开，光标在输入栏里")
+            self.type("hk2")
+            self.key(36, "\r")
+        }
+        step("按 Esc") {
+            self.check(self.store.items.last?.title == "hk2", "又加上了一条：\(self.store.items.last?.title ?? "-")")
+            self.key(53, "\u{1b}")
+        }
+        step("把浮窗隐藏") {
+            self.check(self.controller.isCollapsed && !self.panel.isKeyWindow && self.panel.isVisible,
+                       "按 Esc：键盘交还，浮窗恢复成收起")
+            self.panel.orderOut(nil)
+        }
+        step("隐藏时按快捷键") {
+            self.check(!self.panel.isVisible, "浮窗隐藏了")
+            self.controller.hotKeyPressed()
+        }
+        step("再按一次，回到隐藏") {
+            self.check(self.panel.isVisible && !self.controller.isCollapsed && self.panel.isKeyWindow
+                       && self.panel.firstResponder is NSTextView, "隐藏时按快捷键：浮窗出现并展开，光标在输入栏里")
+            self.controller.hotKeyPressed()
+        }
+        step("恢复原样") {
+            self.check(!self.panel.isVisible && self.controller.isCollapsed, "再按一次：浮窗又隐藏了，下次出来还是收起的")
+            self.panel.orderFrontRegardless()
+            self.controller.setCollapsedForTest(false)
+        }
+        // 两个小窗口：能打开；关掉以后键盘还给之前在用的应用，不落到浮窗上。
+        var opened: NSWindow?
+        step("打开每周小结") {
+            self.check(self.panel.isVisible && !self.controller.isCollapsed && !self.panel.isKeyWindow, "浮窗恢复成展开的，不占键盘")
+            opened = self.controller.openWindowForTest("summary")
+        }
+        step("关掉每周小结") {
+            // 系统不一定同意一个后台应用自己切到前台（真的用鼠标点菜单时一般会同意），
+            // 所以这里只要求窗口看得见、排在别的应用的窗口前面。
+            self.check(opened?.isVisible == true && opened?.title == "每周小结" && self.isFrontmostOrdinaryWindow(opened),
+                       "每周小结窗口打开了，排在最前面（应用\(NSApp.isActive ? "已经" : "还没")切到前台）")
+            opened?.performClose(nil)
+        }
+        step("打开快捷键设置") {
+            self.check(opened?.isVisible == false && !NSApp.isActive && !self.panel.isKeyWindow,
+                       "关掉每周小结后，键盘还给了之前的应用：active=\(NSApp.isActive) panelKey=\(self.panel.isKeyWindow)")
+            opened = self.controller.openWindowForTest("hotkey")
+        }
+        step("按 Esc 关掉快捷键设置") {
+            self.check(opened?.isVisible == true && opened?.title == "全局快捷键" && self.isFrontmostOrdinaryWindow(opened),
+                       "快捷键设置窗口打开了，排在最前面（应用\(NSApp.isActive ? "已经" : "还没")切到前台）")
+            opened?.cancelOperation(nil)
+        }
+        step("结束") {
+            self.check(opened?.isVisible == false && !NSApp.isActive && !self.panel.isKeyWindow,
+                       "关掉快捷键设置后，键盘也还回去了：active=\(NSApp.isActive) panelKey=\(self.panel.isKeyWindow)")
+            self.check(self.panel.isVisible && !self.controller.isCollapsed, "测完后浮窗是展开的")
         }
         waitUntilUserIdle(deadline: Date().addingTimeInterval(180))
     }
@@ -141,7 +228,7 @@ final class UITest {
         let (name, body) = steps.removeFirst()
         print("· \(name)")
         body()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in self?.runNext() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.runNext() }
     }
 
     private func check(_ condition: Bool, _ message: String) {
@@ -167,6 +254,16 @@ final class UITest {
         }
         if let root = panel.contentView { walk(root) }
         return found
+    }
+
+    /// 屏幕上所有应用的普通窗口里，最前面的那个是不是它。
+    private func isFrontmostOrdinaryWindow(_ window: NSWindow?) -> Bool {
+        guard let window,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        else { return false }
+        // 列表是从前往后排的；第 0 层是普通窗口（浮窗、菜单栏这些在更高的层）。
+        let front = list.first { ($0[kCGWindowLayer as String] as? Int) == 0 }
+        return (front?[kCGWindowNumber as String] as? Int) == window.windowNumber
     }
 
     /// 这个位置按下鼠标会不会拖动整个浮窗。

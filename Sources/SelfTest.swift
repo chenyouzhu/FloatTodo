@@ -164,6 +164,7 @@ enum SelfTest {
         check(fallback.status == .ok && fallback.items.count == 6, "TimePlanner：主文件坏了时改用它自己的备份文件")
 
         TagSelfTest.run(root: root, check: check)
+        DueSelfTest.run(root: root, check: check)
         AISelfTest.run(root: root, check: check)
         SystemSelfTest.run(root: root, check: check)
 

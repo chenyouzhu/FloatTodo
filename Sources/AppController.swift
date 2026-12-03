@@ -1,8 +1,9 @@
 import AppKit
 import SwiftUI
+import Combine
 import ServiceManagement
 
-final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     /// 调试用：把界面渲染成一张图片后退出（不碰真实数据和设置）。
     struct Snapshot {
         var path: String
@@ -19,14 +20,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var hoverRow: Int?
         /// 截图的高度（不给就是默认大小）。
         var height: CGFloat?
+        /// 打开改到期时间的小卡片："draft" 是输入栏的那一条，数字是第几条未完成的待办。
+        var dueEdit: String?
+        /// 不截浮窗，改截别的窗口："summary" 每周小结，"hotkey" 快捷键设置。
+        var view: String?
+        /// 每周小结看哪一周：0 本周，-1 上周。
+        var summaryOffset = 0
     }
 
     private enum Keys {
         static let collapsed = "collapsed"
         static let pinned = "pinned"
         static let expandedHeight = "expandedHeight"
+        static let dueSound = "dueSound"
     }
-    private static let frameName = "FloatTodoPanel"
+    /// 记住浮窗位置用的名字。调试、自测时用另一个，不动正在用的那一份。
+    private var frameName: String { defaults === UserDefaults.standard ? "FloatTodoPanel" : "FloatTodoPanelDebug" }
 
     let store: TodoStore
     private let planner: TimePlannerSource
@@ -34,22 +43,39 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let system: SystemMonitor
     private let snapshot: Snapshot?
     private let uiTest: Bool
+    /// 启动时要不要登记全局快捷键（调试、自测时不登记，免得和正在用的那一份抢）。
+    private let registerHotKey: Bool
     private let ui = UIState()
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private(set) var panel: FloatingPanel!
     private var statusItem: NSStatusItem?
     private var timer: Timer?
     private var uiTestRunner: UITest?
     private var terminateSignal: DispatchSourceSignal?
+    private var dueTimer: Timer?
+    private var lastDueCheck = Date()
+    private var storeWatch: AnyCancellable?
+    private let hotKey = GlobalHotKey()
+    /// 用快捷键把浮窗叫出来之前它是什么样子（隐藏着、收起着），用完好恢复。
+    private var summonRestore: (hidden: Bool, collapsed: Bool)?
+    private var summaryWindow: NSWindow?
+    private var summaryModel: SummaryModel?
+    private var hotKeyWindow: NSWindow?
+    private var hotKeySettings: HotKeySettings?
+    /// 打开小窗口（每周小结、快捷键设置）之前正在用的应用，关掉以后把键盘还给它。
+    private var previousApp: NSRunningApplication?
 
     init(store: TodoStore, planner: TimePlannerSource, ai: AIMonitor, system: SystemMonitor,
-         snapshot: Snapshot? = nil, uiTest: Bool = false) {
+         snapshot: Snapshot? = nil, uiTest: Bool = false,
+         defaults: UserDefaults = .standard, registerHotKey: Bool = true) {
         self.store = store
         self.planner = planner
         self.ai = ai
         self.system = system
         self.snapshot = snapshot
         self.uiTest = uiTest
+        self.defaults = defaults
+        self.registerHotKey = registerHotKey
         super.init()
     }
 
@@ -63,16 +89,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         wireActions()
         buildPanel()
         if let snapshot {
+            // 截别的窗口时，先把它建在屏幕外面。
+            var extra: NSWindow?
+            if snapshot.view == "summary" {
+                extra = makeSummaryWindow()
+                summaryModel?.step(snapshot.summaryOffset)
+            } else if snapshot.view == "hotkey" {
+                extra = makeHotKeyWindow()
+            }
+            extra?.setFrameOrigin(NSPoint(x: -20000, y: -20000))
+            extra?.orderFrontRegardless()
             DispatchQueue.main.asyncAfter(deadline: .now() + snapshot.delay) { [weak self] in
-                self?.writeSnapshot(snapshot)
+                self?.writeSnapshot(snapshot, window: extra)
             }
             return
         }
         handleTerminateSignal()
+        setUpHotKey()
         buildStatusItem()
         ai.onRowsChange = { [weak self] in self?.updateStatusBadge() }
         updateStatusBadge()
         observeEnvironment()
+        watchDueTimes()
         if uiTest {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
                 guard let self else { return }
@@ -116,8 +154,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ui.openDataFolder = { [weak self] in self?.openDataFolder(nil) }
         ui.quit = { NSApp.terminate(nil) }
         ui.makeKey = { [weak self] in self?.panel.makeKey() }
-        ui.releaseKey = { [weak self] in self?.panel.releaseKey() }
+        ui.releaseKey = { [weak self] in self?.endSummon() }
+        ui.openSummary = { [weak self] in self?.openSummary(nil) }
+        ui.openHotKeySettings = { [weak self] in self?.openHotKeySettings(nil) }
         ui.editServers = { [weak self] in self?.editServers(nil) }
+        ui.toggleDueSound = { [weak self] in self?.toggleDueSound(nil) }
         ui.caretToEnd = { [weak self] in
             guard let editor = self?.panel.firstResponder as? NSTextView else { return }
             editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
@@ -136,16 +177,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ui.editCategories = snapshot.editTags
             if snapshot.filter == "urgent" {
                 ui.setFilter(.urgent)
+            } else if snapshot.filter == "due" {
+                ui.setFilter(.due)
             } else if let name = snapshot.filter, let hit = store.categories.first(where: { $0.name == name }) {
                 ui.setFilter(.category(hit.id))
             }
             let pending = store.pending(filter: ui.filter)
             if let n = snapshot.hoverRow, pending.indices.contains(n) { ui.debugHover = pending[n].id }
+            if snapshot.dueEdit == "draft" {
+                var due = DueDate(Date()).adding(days: 1)
+                due.minuteOfDay = 15 * 60
+                ui.draftDue = due
+                ui.dueEditing = .draft
+            } else if let n = snapshot.dueEdit.flatMap({ Int($0) }), pending.indices.contains(n) {
+                if pending[n].due == nil { store.setDue(pending[n].id, DueDate(Date())) }
+                ui.dueEditing = .item(pending[n].id)
+            }
         }
 
         var frame = defaultFrame()
         if let height = snapshot?.height { frame.size.height = min(max(height, Layout.minExpanded.height), Layout.maxSize.height) }
         panel = FloatingPanel(contentRect: frame)
+        panel.onCancel = { [weak self] in self?.endSummon() }
 
         let background: NSView
         if live {
@@ -173,7 +226,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if live {
             // 记住上次的位置和大小。
-            panel.setFrameAutosaveName(Self.frameName)
+            panel.setFrameAutosaveName(frameName)
             fitHeightToState()
             ensureOnScreen()
         } else {
@@ -241,7 +294,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         defaults.set(collapsed, forKey: Keys.collapsed)
         applySizeLimits()
         panel.setFrame(frame, display: true, animate: snapshot == nil)
-        panel.saveFrame(usingName: Self.frameName)
+        panel.saveFrame(usingName: frameName)
     }
 
     /// 浮窗如果跑到了所有屏幕外面（比如拔掉了外接显示器），就放回主屏右上角。
@@ -307,6 +360,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(menu, "显示资源监控", #selector(toggleSystem(_:))).state = system.enabled ? .on : .off
         add(menu, "编辑服务器列表…", #selector(editServers(_:)))
         menu.addItem(.separator())
+        add(menu, "每周小结…", #selector(openSummary(_:)))
+        add(menu, ui.hotKeyLabel.isEmpty ? "全局快捷键…" : "全局快捷键（\(ui.hotKeyLabel)）…", #selector(openHotKeySettings(_:)))
+        add(menu, "待办到点时响一声", #selector(toggleDueSound(_:))).state = ui.dueSound ? .on : .off
+        menu.addItem(.separator())
         add(menu, "清除已完成", #selector(clearCompleted(_:)))
         add(menu, "打开数据文件夹", #selector(openDataFolder(_:)))
         menu.addItem(.separator())
@@ -369,6 +426,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         system.enabled.toggle()
     }
 
+    @objc private func toggleDueSound(_ sender: Any?) {
+        ui.dueSound.toggle()
+        defaults.set(ui.dueSound, forKey: Keys.dueSound)
+    }
+
     /// 服务器列表是数据文件夹里的 servers.json：每台一个名字加一个 ssh 主机名。改完重新打开浮窗待办生效。
     @objc private func editServers(_ sender: Any?) {
         _ = SystemMonitor.loadServers(directory: store.directory)   // 文件不存在时先生成默认的
@@ -389,6 +451,150 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func quit(_ sender: Any?) {
         NSApp.terminate(nil)
+    }
+
+    // MARK: 全局快捷键
+
+    private func setUpHotKey() {
+        hotKey.onPress = { [weak self] in self?.hotKeyPressed() }
+        NotificationCenter.default.addObserver(self, selector: #selector(panelLostKey(_:)),
+                                               name: NSWindow.didResignKeyNotification, object: panel)
+        guard registerHotKey, let combo = KeyCombo.load(defaults) else { return }
+        if hotKey.register(combo) {
+            ui.hotKeyLabel = combo.label
+        } else {
+            NSLog("FloatTodo: 全局快捷键 %@ 没有登记上（可能被别的应用占用了）", combo.label)
+        }
+    }
+
+    /// 按下全局快捷键：把浮窗叫出来，光标放进输入栏；已经在浮窗里打字时再按一次，回到刚才的样子。
+    func hotKeyPressed() {
+        if panel.isVisible && panel.isKeyWindow {
+            endSummon()
+        } else {
+            summon()
+        }
+    }
+
+    private func summon() {
+        if summonRestore == nil {
+            summonRestore = (hidden: !panel.isVisible, collapsed: ui.collapsed)
+        }
+        let restore = summonRestore
+        if !panel.isVisible { showPanel() }
+        if ui.collapsed { setCollapsed(false) }
+        // 浮窗是「不激活应用」的面板：可以直接接管键盘，正在用的应用还留在前台。
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        summonRestore = restore
+        ui.focusAdd += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, self.panel.isKeyWindow, !(self.panel.firstResponder is NSTextView) else { return }
+            self.ui.focusAdd += 1
+        }
+    }
+
+    /// 把键盘还给之前的应用；如果浮窗是用快捷键叫出来的，恢复它之前的样子。
+    private func endSummon() {
+        let restore = summonRestore
+        summonRestore = nil
+        panel.releaseKey()
+        guard let restore else { return }
+        if restore.collapsed { setCollapsed(true) }
+        if restore.hidden { panel.orderOut(nil) }
+    }
+
+    /// 用鼠标点到别处去了：浮窗就保持现在的样子，不再恢复。
+    @objc private func panelLostKey(_ sender: Any?) {
+        summonRestore = nil
+    }
+
+    /// 换一个快捷键并保存；nil 是停用。登记不上时返回 false，什么都不改。
+    private func applyHotKey(_ combo: KeyCombo?) -> Bool {
+        guard let combo else {
+            hotKey.unregister()
+            KeyCombo.save(nil, to: defaults)
+            ui.hotKeyLabel = ""
+            return true
+        }
+        guard hotKey.register(combo) else { return false }
+        KeyCombo.save(combo, to: defaults)
+        ui.hotKeyLabel = combo.label
+        return true
+    }
+
+    private func makeHotKeyWindow() -> NSWindow {
+        if let hotKeyWindow { return hotKeyWindow }
+        let settings = HotKeySettings(combo: snapshot == nil ? hotKey.combo : .standard)
+        settings.apply = { [weak self] combo in self?.applyHotKey(combo) ?? false }
+        settings.suspend = { [weak self] in self?.hotKey.unregister() }
+        let window = UtilityWindow.make(title: "全局快捷键", size: NSSize(width: 360, height: 230), resizable: false)
+        let host = NSHostingView(rootView: HotKeySettingsView(settings: settings))
+        window.contentView = host
+        window.setContentSize(host.fittingSize)
+        window.center()
+        window.delegate = self
+        hotKeySettings = settings
+        hotKeyWindow = window
+        return window
+    }
+
+    @objc private func openHotKeySettings(_ sender: Any?) {
+        present(makeHotKeyWindow())
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow else { return }
+        // 快捷键窗口关掉时，如果正录到一半，就恢复原来的快捷键。
+        if closing === hotKeyWindow { hotKeySettings?.cancelRecording() }
+        // 小窗口都关掉以后，把键盘还给之前在用的应用（不然焦点会落到浮窗上）。
+        let stillOpen = [summaryWindow, hotKeyWindow].contains { $0 != nil && $0 !== closing && $0?.isVisible == true }
+        guard !stillOpen else { return }
+        DispatchQueue.main.async { [weak self] in self?.returnToPreviousApp() }
+    }
+
+    private func present(_ window: NSWindow) {
+        if !NSApp.isActive { previousApp = NSWorkspace.shared.frontmostApplication }
+        // 系统不一定马上同意把这个应用切到前台，所以先保证窗口本身排到最前面看得见；
+        // 就算没切过来，点一下窗口也就过来了。
+        window.orderFrontRegardless()
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKey()
+    }
+
+    private func returnToPreviousApp() {
+        let previous = previousApp
+        previousApp = nil
+        if panel.isKeyWindow { panel.releaseKey() }
+        if let previous, !previous.isTerminated, previous != NSRunningApplication.current {
+            NSApp.yieldActivation(to: previous)
+            previous.activate()
+        } else {
+            NSApp.deactivate()
+        }
+    }
+
+    // MARK: 每周小结
+
+    private func makeSummaryWindow() -> NSWindow {
+        if let summaryWindow { return summaryWindow }
+        let model = SummaryModel(store: store)
+        let window = UtilityWindow.make(title: "每周小结", size: NSSize(width: 380, height: 580), resizable: true)
+        let host = NSHostingView(rootView: SummaryView(model: model))
+        host.sizingOptions = [.minSize, .maxSize]
+        window.contentView = host
+        window.setContentSize(NSSize(width: 380, height: 580))
+        window.center()
+        window.delegate = self
+        summaryModel = model
+        summaryWindow = window
+        return window
+    }
+
+    @objc private func openSummary(_ sender: Any?) {
+        let window = makeSummaryWindow()
+        if !window.isVisible { summaryModel?.showThisWeek() }
+        present(window)
     }
 
     // MARK: 主菜单（只为了让输入框里的复制粘贴快捷键可用）
@@ -439,7 +645,45 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.async { [weak self] in
             self?.store.rolloverIfNeeded()
             self?.planner.reload()
+            self?.checkDue()
         }
+    }
+
+    // MARK: 待办到点提醒
+
+    /// 写了几点的待办：到点时浮窗边框闪几下，可以响一声。除了每分钟查一次，还在最近的那个时刻准点查。
+    private func watchDueTimes() {
+        ui.dueSound = defaults.object(forKey: Keys.dueSound) as? Bool ?? true
+        lastDueCheck = Date()
+        storeWatch = store.$items.receive(on: DispatchQueue.main).sink { [weak self] _ in
+            self?.scheduleDueTimer()
+        }
+        scheduleDueTimer()
+    }
+
+    private func scheduleDueTimer() {
+        dueTimer?.invalidate()
+        dueTimer = nil
+        guard let next = store.nextDueMoment(after: Date()) else { return }
+        let timer = Timer(fire: next.addingTimeInterval(0.2), interval: 0, repeats: false) { [weak self] _ in
+            self?.checkDue()
+        }
+        timer.tolerance = 1
+        RunLoop.main.add(timer, forMode: .common)
+        dueTimer = timer
+    }
+
+    private func checkDue() {
+        let now = Date()
+        let fired = store.becameDue(after: lastDueCheck, upTo: now)
+        lastDueCheck = now
+        ui.now = now
+        if !fired.isEmpty {
+            NSLog("FloatTodo: 有 %d 条待办到点了", fired.count)
+            ui.dueFlash += 1
+            if ui.dueSound && !uiTest { NSSound(named: NSSound.Name("Ping"))?.play() }
+        }
+        scheduleDueTimer()
     }
 
     /// 睡醒后网络要过几秒才恢复，稍等一下再重连服务器。
@@ -452,14 +696,31 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func panelFrameChanged(_ sender: Any?) {
-        panel.saveFrame(usingName: Self.frameName)
+        panel.saveFrame(usingName: frameName)
+    }
+
+    // MARK: 界面自测用
+
+    var isCollapsed: Bool { ui.collapsed }
+    func setCollapsedForTest(_ collapsed: Bool) { setCollapsed(collapsed) }
+
+    /// 像从菜单里点开一样，打开「每周小结」（"summary"）或「全局快捷键」（"hotkey"）窗口。
+    func openWindowForTest(_ name: String) -> NSWindow? {
+        if name == "summary" {
+            openSummary(nil)
+            return summaryWindow
+        }
+        openHotKeySettings(nil)
+        return hotKeyWindow
     }
 
     // MARK: 调试截图
 
-    private func writeSnapshot(_ snapshot: Snapshot) {
-        guard let host = panel.contentView?.subviews.first else { exit(2) }
-        panel.contentView?.layoutSubtreeIfNeeded()
+    private func writeSnapshot(_ snapshot: Snapshot, window: NSWindow? = nil) {
+        // 默认截浮窗；给了别的窗口就截那个窗口的内容（没有圆角）。
+        guard let host = window?.contentView ?? panel.contentView?.subviews.first else { exit(2) }
+        let corner: CGFloat = window == nil ? Layout.corner : 0
+        (window?.contentView ?? panel.contentView)?.layoutSubtreeIfNeeded()
         let bounds = host.bounds
         guard let rep = host.bitmapImageRepForCachingDisplay(in: bounds) else { exit(2) }
         if let bitmap = rep.bitmapData {
@@ -478,7 +739,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: canvas)
         let isDark = host.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         (isDark ? NSColor(white: 0.16, alpha: 1) : NSColor(white: 0.95, alpha: 1)).setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: Layout.corner, yRadius: Layout.corner).fill()
+        NSBezierPath(roundedRect: bounds, xRadius: corner, yRadius: corner).fill()
         rep.draw(in: bounds, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         NSGraphicsContext.restoreGraphicsState()
 

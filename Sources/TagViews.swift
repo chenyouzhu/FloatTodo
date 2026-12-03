@@ -175,6 +175,14 @@ struct TodoFilterBar: View {
                     toggle(.urgent)
                 }
             }
+            // 今天到期和已经过期的。
+            if store.dueCount > 0 || ui.filter == .due {
+                FilterChip(title: "到期", count: store.dueCount, tint: DueStyle.color(.today),
+                           symbol: "clock.fill", selected: ui.filter == .due,
+                           hint: "今天到期和已经过期的") {
+                    toggle(.due)
+                }
+            }
             Button {
                 ui.editCategories.toggle()
             } label: {
@@ -205,6 +213,8 @@ struct FilterChip: View {
     let tint: Color?
     let symbol: String?
     let selected: Bool
+    /// 鼠标停在上面时的说明里怎么称呼这一部分（不给就用标题）。
+    var hint: String? = nil
     let action: () -> Void
 
     var body: some View {
@@ -235,7 +245,7 @@ struct FilterChip: View {
             .contentShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
-        .help(selected ? "正在只看「\(title)」，再点一下看全部" : "只看「\(title)」")
+        .help(selected ? "正在只看\(hint ?? "「\(title)」")，再点一下看全部" : "只看\(hint ?? "「\(title)」")")
         .accessibilityLabel("筛选：\(title)")
     }
 

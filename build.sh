@@ -45,8 +45,8 @@ cp Resources/Info.plist "$APP/Contents/Info.plist"
 # 每次编译记一个编译号（年月日.时分秒），方便知道装的是哪一版。
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(date +%Y%m%d.%H%M%S)" "$APP/Contents/Info.plist"
 
-# 用本机固定证书签名：这样每次编译出来的应用在系统眼里是同一个，重装后不用重新询问权限
-# （比如读取 TimePlanner 的数据）。证书在 Signing/ 里，由 Tools/make_signing_identity.sh 建立。
+# 用本机固定证书签名：这样每次编译出来的应用在系统眼里是同一个身份，系统少问几次权限
+# （比如读取 TimePlanner 的数据；实测并不能完全避免再次询问）。证书在 Signing/ 里，由 Tools/make_signing_identity.sh 建立。
 SIGN_NAME="FloatTodo Local Signing"
 SIGN_KEYCHAIN="$PWD/Signing/floattodo-signing.keychain-db"
 
@@ -66,7 +66,7 @@ sign_with_local_identity() {
 
 echo "==> 签名"
 if sign_with_local_identity; then
-    echo "    已用本机固定证书签名（重装后系统不用重新询问权限）"
+    echo "    已用本机固定证书签名"
 else
     echo "    没有可用的本机证书（可运行 Tools/make_signing_identity.sh 建一个），改用临时签名"
     codesign --force --sign - "$APP"
