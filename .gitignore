@@ -1,0 +1,12 @@
+# 编译和打包的产物
+build/
+dist/
+
+# 本机的签名证书和私钥：只留在这台电脑上，绝对不要提交
+Signing/
+*.keychain
+*.keychain-db
+*.p12
+*.pem
+
+.DS_Store

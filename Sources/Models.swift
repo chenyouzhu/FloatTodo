@@ -1,0 +1,569 @@
+import Foundation
+import Combine
+
+/// 一条待办。
+struct TodoItem: Identifiable, Codable, Equatable {
+    var id: UUID
+    var title: String
+    var done: Bool
+    /// 每天重复：新的一天开始时自动恢复为未完成。
+    var daily: Bool
+    /// 属于哪个类型（TodoCategory.id）；nil 表示未分类。
+    var category: String?
+    /// 紧急：排在同组的最前面，并带一面红旗。
+    var urgent: Bool
+    var createdAt: Date
+    var doneAt: Date?
+
+    init(id: UUID = UUID(), title: String, done: Bool = false, daily: Bool = false,
+         category: String? = nil, urgent: Bool = false,
+         createdAt: Date = Date(), doneAt: Date? = nil) {
+        self.id = id
+        self.title = title
+        self.done = done
+        self.daily = daily
+        self.category = category
+        self.urgent = urgent
+        self.createdAt = createdAt
+        self.doneAt = doneAt
+    }
+
+    // 缺字段时用默认值，方便以后给文件加新字段或手动编辑。
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        title = try c.decode(String.self, forKey: .title)
+        done = try c.decodeIfPresent(Bool.self, forKey: .done) ?? false
+        daily = try c.decodeIfPresent(Bool.self, forKey: .daily) ?? false
+        category = try c.decodeIfPresent(String.self, forKey: .category)
+        urgent = try c.decodeIfPresent(Bool.self, forKey: .urgent) ?? false
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        doneAt = try c.decodeIfPresent(Date.self, forKey: .doneAt)
+    }
+}
+
+/// 待办的类型（比如「实验」「文章」）：一个名字加一种颜色。
+struct TodoCategory: Identifiable, Codable, Equatable {
+    var id: String
+    var name: String
+    /// 颜色名，取自 TagPalette.keys。
+    var color: String
+
+    init(id: String = TodoCategory.newID(), name: String, color: String) {
+        self.id = id
+        self.name = name
+        self.color = color
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? TodoCategory.newID()
+        color = try c.decodeIfPresent(String.self, forKey: .color) ?? "gray"
+    }
+
+    static func newID() -> String { String(UUID().uuidString.prefix(8)).lowercased() }
+}
+
+/// 类型可以选的颜色。红色留给「紧急」，不在这里。
+enum TagPalette {
+    static let keys = ["green", "blue", "orange", "purple", "pink", "teal", "yellow", "indigo", "brown", "gray"]
+
+    static func name(_ key: String) -> String {
+        switch key {
+        case "green": return "绿色"
+        case "blue": return "蓝色"
+        case "orange": return "橙色"
+        case "purple": return "紫色"
+        case "pink": return "粉色"
+        case "teal": return "青色"
+        case "yellow": return "黄色"
+        case "indigo": return "靛蓝"
+        case "brown": return "棕色"
+        default: return "灰色"
+        }
+    }
+}
+
+/// 只看哪一部分待办。
+enum TodoFilter: Equatable {
+    case all
+    case category(String)
+    case urgent
+}
+
+/// 按类型分组后的一组待办；category 为 nil 的是「未分类」。
+struct TodoGroup: Identifiable {
+    var id: String
+    var category: TodoCategory?
+    var items: [TodoItem]
+}
+
+/// 输入时顺手写的标记：开头或结尾的「#类型名」归类，「!!」（或单独的一个「!」）标为紧急。
+enum QuickEntry {
+    struct Result: Equatable {
+        var title: String
+        var category: String?
+        var urgent: Bool
+    }
+
+    private static let marks: Set<Character> = ["!", "！"]
+    private static let hashes: Set<Character> = ["#", "＃"]
+
+    static func parse(_ raw: String, categories: [TodoCategory]) -> Result {
+        let original = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = Substring(original)
+        var category: String?
+        var urgent = false
+
+        func trim() {
+            while let first = text.first, first.isWhitespace { text.removeFirst() }
+            while let last = text.last, last.isWhitespace { text.removeLast() }
+        }
+        /// 这个词是不是标记；是的话记下来。
+        func consume(_ word: Substring) -> Bool {
+            guard let first = word.first else { return false }
+            if word.allSatisfy({ marks.contains($0) }) {
+                urgent = true
+                return true
+            }
+            if hashes.contains(first) {
+                let name = word.dropFirst().lowercased()
+                if let hit = categories.first(where: { $0.name.lowercased() == name }) {
+                    category = hit.id
+                    return true
+                }
+            }
+            return false
+        }
+
+        // 只看最前和最后的词，中间的文字原样保留。
+        var changed = true
+        while changed && !text.isEmpty {
+            changed = false
+            trim()
+            let head = text.prefix { !$0.isWhitespace }
+            if consume(head) {
+                text = text.dropFirst(head.count)
+                changed = true
+                continue
+            }
+            let tailLength = text.reversed().prefix { !$0.isWhitespace }.count
+            if consume(text.suffix(tailLength)) {
+                text = text.dropLast(tailLength)
+                changed = true
+            }
+        }
+        trim()
+        // 紧贴在文字前后的「!!」。单个感叹号当作普通标点，不动它。
+        let leading = text.prefix { marks.contains($0) }.count
+        if leading >= 2 {
+            text = text.dropFirst(leading)
+            urgent = true
+        }
+        let trailing = text.reversed().prefix { marks.contains($0) }.count
+        if trailing >= 2 {
+            text = text.dropLast(trailing)
+            urgent = true
+        }
+        trim()
+        // 去掉标记后什么都不剩，就当它不是标记，原样保留。
+        guard !text.isEmpty else { return Result(title: original, category: nil, urgent: false) }
+        return Result(title: String(text), category: category, urgent: urgent)
+    }
+}
+
+private struct StoreFile: Codable {
+    var version: Int
+    /// 上一次整理清单的日期（yyyy-MM-dd）。
+    var day: String
+    /// 类型列表。老版本的文件里没有这一项。
+    var categories: [TodoCategory]?
+    var items: [TodoItem]
+}
+
+/// 待办数据：保存在本地 JSON 文件里，未完成的排在前面，已完成的排在后面。
+final class TodoStore: ObservableObject {
+    @Published private(set) var items: [TodoItem] = []
+    @Published private(set) var categories: [TodoCategory] = TodoStore.defaultCategories
+    @Published private(set) var day: String = ""
+
+    let directory: URL
+    private let clock: () -> Date
+
+    var fileURL: URL { directory.appendingPathComponent("todos.json") }
+    var historyURL: URL { directory.appendingPathComponent("history.md") }
+
+    static var defaultDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return base.appendingPathComponent("FloatTodo", isDirectory: true)
+    }
+
+    static let defaultCategories = [
+        TodoCategory(id: "experiment", name: "实验", color: "green"),
+        TodoCategory(id: "paper", name: "文章", color: "blue"),
+    ]
+    static let maxCategories = 12
+    static let maxCategoryName = 12
+
+    init(directory: URL = TodoStore.defaultDirectory, clock: @escaping () -> Date = { Date() }) {
+        self.directory = directory
+        self.clock = clock
+        load()
+        rolloverIfNeeded()
+    }
+
+    var doneCount: Int { items.lazy.filter { $0.done }.count }
+    var urgentCount: Int { items.lazy.filter { !$0.done && $0.urgent }.count }
+
+    // MARK: 显示顺序
+
+    func category(_ id: String?) -> TodoCategory? {
+        guard let id else { return nil }
+        return categories.first { $0.id == id }
+    }
+
+    /// 这一条实际归在哪个类型下（类型被删掉的算未分类）。
+    private func categoryID(of item: TodoItem) -> String? { category(item.category)?.id }
+
+    func matches(_ item: TodoItem, _ filter: TodoFilter) -> Bool {
+        switch filter {
+        case .all: return true
+        case .urgent: return item.urgent
+        case .category(let id): return categoryID(of: item) == id
+        }
+    }
+
+    /// 未完成的待办：紧急的排在前面，其余保持手动排的顺序。
+    func pending(filter: TodoFilter = .all) -> [TodoItem] {
+        let open = items.filter { !$0.done && matches($0, filter) }
+        return open.filter { $0.urgent } + open.filter { !$0.urgent }
+    }
+
+    func finished(filter: TodoFilter = .all) -> [TodoItem] {
+        items.filter { $0.done && matches($0, filter) }
+    }
+
+    /// 按类型分组：顺序同类型列表，未分类的在最后；没有待办的类型不出现。
+    func groups(_ list: [TodoItem]) -> [TodoGroup] {
+        var result: [TodoGroup] = []
+        for category in categories {
+            let members = list.filter { categoryID(of: $0) == category.id }
+            if !members.isEmpty {
+                result.append(TodoGroup(id: category.id, category: category, items: members))
+            }
+        }
+        let rest = list.filter { categoryID(of: $0) == nil }
+        if !rest.isEmpty {
+            result.append(TodoGroup(id: "", category: nil, items: rest))
+        }
+        return result
+    }
+
+    func pendingCount(category id: String) -> Int {
+        items.lazy.filter { !$0.done && self.categoryID(of: $0) == id }.count
+    }
+
+    /// 还没做完的待办里有没有归了类的（都没归类时就不用分组显示）。
+    var hasCategorizedPending: Bool {
+        items.contains { !$0.done && categoryID(of: $0) != nil }
+    }
+
+    // MARK: 编辑
+
+    /// 添加一条。标题里开头或结尾的「#类型名」「!!」会被当作标记（见 QuickEntry）。
+    @discardableResult
+    func add(_ rawTitle: String, category: String? = nil, urgent: Bool = false) -> TodoItem? {
+        let parsed = QuickEntry.parse(rawTitle, categories: categories)
+        guard !parsed.title.isEmpty else { return nil }
+        let item = TodoItem(title: parsed.title,
+                            category: self.category(parsed.category ?? category)?.id,
+                            urgent: parsed.urgent || urgent,
+                            createdAt: clock())
+        items.insert(item, at: firstDoneIndex)
+        save()
+        return item
+    }
+
+    func toggle(_ id: UUID) {
+        guard let i = index(of: id) else { return }
+        var item = items.remove(at: i)
+        item.done.toggle()
+        item.doneAt = item.done ? clock() : nil
+        // 刚完成的放到「已完成」最上面；取消完成的放回「未完成」最后。
+        items.insert(item, at: firstDoneIndex)
+        save()
+    }
+
+    /// 改标题；改成空白等于删除。标题里写了「#类型名」「!!」的话顺便改类型、标紧急。
+    func rename(_ id: UUID, to rawTitle: String) {
+        guard let i = index(of: id) else { return }
+        let parsed = QuickEntry.parse(rawTitle, categories: categories)
+        if parsed.title.isEmpty {
+            items.remove(at: i)
+        } else {
+            var item = items[i]
+            item.title = parsed.title
+            if let category = parsed.category { item.category = category }
+            if parsed.urgent { item.urgent = true }
+            guard item != items[i] else { return }
+            items[i] = item
+        }
+        save()
+    }
+
+    func setDaily(_ id: UUID, _ daily: Bool) {
+        guard let i = index(of: id), items[i].daily != daily else { return }
+        items[i].daily = daily
+        save()
+    }
+
+    func setCategory(_ id: UUID, _ category: String?) {
+        guard let i = index(of: id) else { return }
+        let value = self.category(category)?.id
+        guard items[i].category != value else { return }
+        items[i].category = value
+        save()
+    }
+
+    func setUrgent(_ id: UUID, _ urgent: Bool) {
+        guard let i = index(of: id), items[i].urgent != urgent else { return }
+        items[i].urgent = urgent
+        save()
+    }
+
+    func delete(_ id: UUID) {
+        guard let i = index(of: id) else { return }
+        items.remove(at: i)
+        save()
+    }
+
+    /// 把一条拖到另一条的位置上（只在界面上的同一段内移动）。
+    func move(_ id: UUID, onto target: UUID, grouped: Bool = false) {
+        guard let from = index(of: id), let to = index(of: target), from != to,
+              peers(of: from, grouped: grouped).contains(to) else { return }
+        let item = items.remove(at: from)
+        items.insert(item, at: to)
+        save()
+    }
+
+    func moveUp(_ id: UUID, grouped: Bool = false) { shift(id, by: -1, grouped: grouped) }
+    func moveDown(_ id: UUID, grouped: Bool = false) { shift(id, by: 1, grouped: grouped) }
+
+    func moveToTop(_ id: UUID, grouped: Bool = false) {
+        guard let i = index(of: id), let top = peers(of: i, grouped: grouped).first, i != top else { return }
+        let item = items.remove(at: i)
+        items.insert(item, at: top)
+        save()
+    }
+
+    /// 清掉已完成的一次性待办（写进历史记录）；每天重复的会保留。
+    func clearCompleted() {
+        let cleared = items.filter { $0.done && !$0.daily }
+        guard !cleared.isEmpty else { return }
+        appendHistory(day: day, cleared)
+        items.removeAll { $0.done && !$0.daily }
+        save()
+    }
+
+    // MARK: 类型管理
+
+    /// 新建一个类型。不给名字时先叫「新类型」；名字为空或重名时不建，返回 nil。
+    @discardableResult
+    func addCategory(name rawName: String? = nil, color: String? = nil) -> TodoCategory? {
+        guard categories.count < Self.maxCategories else { return nil }
+        let name: String
+        if let rawName {
+            guard let clean = Self.cleanCategoryName(rawName), !nameTaken(clean, except: nil) else { return nil }
+            name = clean
+        } else {
+            var n = 1
+            var candidate = "新类型"
+            while nameTaken(candidate, except: nil) {
+                n += 1
+                candidate = "新类型\(n)"
+            }
+            name = candidate
+        }
+        let used = Set(categories.map { $0.color })
+        let pick = color.flatMap { TagPalette.keys.contains($0) ? $0 : nil }
+            ?? TagPalette.keys.first { !used.contains($0) }
+            ?? TagPalette.keys[categories.count % TagPalette.keys.count]
+        let category = TodoCategory(name: name, color: pick)
+        categories.append(category)
+        save()
+        return category
+    }
+
+    /// 改名；名字为空或和别的类型重名时不改，返回 false。
+    @discardableResult
+    func renameCategory(_ id: String, to rawName: String) -> Bool {
+        guard let i = categories.firstIndex(where: { $0.id == id }),
+              let name = Self.cleanCategoryName(rawName), !nameTaken(name, except: id) else { return false }
+        if categories[i].name != name {
+            categories[i].name = name
+            save()
+        }
+        return true
+    }
+
+    func setCategoryColor(_ id: String, _ color: String) {
+        guard let i = categories.firstIndex(where: { $0.id == id }),
+              TagPalette.keys.contains(color), categories[i].color != color else { return }
+        categories[i].color = color
+        save()
+    }
+
+    /// 删掉一个类型；原来属于它的待办变成未分类，待办本身不删。
+    func deleteCategory(_ id: String) {
+        guard let i = categories.firstIndex(where: { $0.id == id }) else { return }
+        categories.remove(at: i)
+        var updated = items
+        for j in updated.indices where updated[j].category == id {
+            updated[j].category = nil
+        }
+        items = updated
+        save()
+    }
+
+    func moveCategory(_ id: String, by offset: Int) {
+        guard let i = categories.firstIndex(where: { $0.id == id }) else { return }
+        let j = i + offset
+        guard categories.indices.contains(j) else { return }
+        categories.swapAt(i, j)
+        save()
+    }
+
+    /// 类型名里不留空格（这样才能用「#类型名」），开头的 # 去掉，最长 12 个字。
+    static func cleanCategoryName(_ raw: String) -> String? {
+        var name = raw.filter { !$0.isWhitespace }
+        while let first = name.first, first == "#" || first == "＃" { name.removeFirst() }
+        name = String(name.prefix(maxCategoryName))
+        return name.isEmpty ? nil : name
+    }
+
+    private func nameTaken(_ name: String, except id: String?) -> Bool {
+        categories.contains { $0.id != id && $0.name.lowercased() == name.lowercased() }
+    }
+
+    // MARK: 每日整理
+
+    /// 日期变了就整理一次：已完成的记入历史；每天重复的恢复为未完成；
+    /// 已完成的一次性待办移除；没做完的留到今天。
+    func rolloverIfNeeded() {
+        let today = Self.dayString(clock())
+        guard today != day else { return }
+        if !day.isEmpty {
+            appendHistory(day: day, items.filter { $0.done })
+            var kept: [TodoItem] = []
+            for var item in items {
+                if item.daily {
+                    item.done = false
+                    item.doneAt = nil
+                    kept.append(item)
+                } else if !item.done {
+                    kept.append(item)
+                }
+            }
+            items = kept
+        }
+        day = today
+        save()
+    }
+
+    static func dayString(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = .current
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: date)
+    }
+
+    // MARK: 读写
+
+    private var firstDoneIndex: Int { items.firstIndex(where: { $0.done }) ?? items.count }
+    private func index(of id: UUID) -> Int? { items.firstIndex(where: { $0.id == id }) }
+
+    /// 界面上和第 i 条排在同一段里的那些：完成状态相同；未完成的还要同样紧急，
+    /// 按类型分组显示时还要同一类型。只在这些之间调整顺序，界面上才看得出变化。
+    private func peers(of i: Int, grouped: Bool) -> [Int] {
+        let item = items[i]
+        return items.indices.filter { j in
+            let other = items[j]
+            guard other.done == item.done else { return false }
+            if item.done { return true }
+            guard other.urgent == item.urgent else { return false }
+            return !grouped || categoryID(of: other) == categoryID(of: item)
+        }
+    }
+
+    private func shift(_ id: UUID, by offset: Int, grouped: Bool) {
+        guard let i = index(of: id) else { return }
+        let group = peers(of: i, grouped: grouped)
+        guard let position = group.firstIndex(of: i), group.indices.contains(position + offset) else { return }
+        items.swapAt(i, group[position + offset])
+        save()
+    }
+
+    private func load() {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: fileURL.path) else { return }
+        do {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let file = try decoder.decode(StoreFile.self, from: Data(contentsOf: fileURL))
+            day = file.day
+            // 保证「未完成在前、已完成在后」，组内顺序不变。
+            items = file.items.filter { !$0.done } + file.items.filter { $0.done }
+            if let saved = file.categories {
+                var seen = Set<String>()
+                categories = saved.filter { seen.insert($0.id).inserted }
+            }
+        } catch {
+            // 文件坏了也不覆盖它：改个名字留着，再从空清单开始。
+            let stamp = Int(clock().timeIntervalSince1970)
+            let backup = directory.appendingPathComponent("todos.corrupt-\(stamp).json")
+            try? fm.moveItem(at: fileURL, to: backup)
+            NSLog("FloatTodo: 读取 todos.json 失败（%@），原文件已改名为 %@",
+                  String(describing: error), backup.lastPathComponent)
+        }
+    }
+
+    private func save() {
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(StoreFile(version: 1, day: day, categories: categories, items: items))
+            try data.write(to: fileURL, options: .atomic)
+        } catch {
+            NSLog("FloatTodo: 保存失败：%@", String(describing: error))
+        }
+    }
+
+    private func appendHistory(day: String, _ finished: [TodoItem]) {
+        guard !finished.isEmpty else { return }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            var text = (try? String(contentsOf: historyURL, encoding: .utf8)) ?? "# 已完成记录\n"
+            let header = "## \(day)"
+            let lastHeader = text.split(separator: "\n").last(where: { $0.hasPrefix("## ") })
+            if lastHeader.map(String.init) != header {
+                if !text.hasSuffix("\n") { text += "\n" }
+                text += "\n\(header)\n"
+            } else if !text.hasSuffix("\n") {
+                text += "\n"
+            }
+            for item in finished {
+                let line = item.title.replacingOccurrences(of: "\n", with: " ")
+                let tag = category(item.category).map { "[\($0.name)] " } ?? ""
+                text += "- [x] \(tag)\(line)\(item.daily ? "（每天）" : "")\n"
+            }
+            try text.write(to: historyURL, atomically: true, encoding: .utf8)
+        } catch {
+            NSLog("FloatTodo: 写入历史记录失败：%@", String(describing: error))
+        }
+    }
+}
