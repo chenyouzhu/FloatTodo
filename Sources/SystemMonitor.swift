@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Combine
+import IOKit
 
 // MARK: - 数据
 
@@ -17,7 +18,41 @@ struct DiskUsage: Equatable, Identifiable {
 struct GPUUsage: Equatable {
     var utilization: Double   // 0...1
     var memoryUsed: UInt64    // 字节
-    var memoryTotal: UInt64
+    var memoryTotal: UInt64   // 0 = 不知道（Mac 的 GPU 和内存共用）
+}
+
+/// 点开一个数看的是哪一样。
+enum MonitorResource: String, CaseIterable {
+    case cpu, gpu, memory, disk
+}
+
+/// 本机上的一个程序，或者服务器上的一个用户，各占了多少。
+struct UsageEntry: Equatable, Identifiable {
+    var name: String
+    /// 用了几个核（1 = 一个核满载）。
+    var cpu: Double = 0
+    var memory: UInt64 = 0
+    /// 本机：GPU 忙于它的时间占比；服务器：它在各张卡上的占用率之和（1 = 一张卡满载）。nil = 读不到。
+    var gpu: Double?
+    /// 服务器：占的显存。
+    var gpuMemory: UInt64 = 0
+    /// 服务器：在用哪几张卡。
+    var gpuCards: [Int] = []
+    /// 本机：每秒读写磁盘多少字节。
+    var diskRead: Double = 0
+    var diskWrite: Double = 0
+    var processes = 0
+    var id: String { name }
+
+    /// 按某一样从多到少排时用的数。
+    func amount(_ resource: MonitorResource) -> Double {
+        switch resource {
+        case .cpu: return cpu
+        case .memory: return Double(memory)
+        case .gpu: return gpuMemory > 0 ? Double(gpuMemory) : (gpu ?? 0)
+        case .disk: return diskRead + diskWrite
+        }
+    }
 }
 
 struct MachineStats: Equatable {
@@ -30,6 +65,8 @@ struct MachineStats: Equatable {
     var load: Double?
     var cores: Int?
     var gpus: [GPUUsage] = []
+    /// 本机：各程序；服务器：各用户。nil = 还没统计出来（本机只在点开详情时才统计）。
+    var consumers: [UsageEntry]?
 
     var memoryFraction: Double? {
         guard let memoryUsed, let memoryTotal, memoryTotal > 0 else { return nil }
@@ -39,6 +76,28 @@ struct MachineStats: Equatable {
     /// 一行里显示的那块盘：主目录所在的盘，没有就用系统盘。
     var primaryDisk: DiskUsage? {
         disks.first { $0.mount == homeMount } ?? disks.first { $0.mount == "/" } ?? disks.first
+    }
+
+    /// 本机 GPU 那一格显示的数：最忙的那块 GPU。
+    var gpuFraction: Double? { gpus.map(\.utilization).max() }
+
+    /// 这一样占得最多的几个程序 / 用户（太小的不列）。
+    func top(_ resource: MonitorResource, limit: Int = 5) -> [UsageEntry] {
+        let floor: Double
+        switch resource {
+        case .cpu: floor = 0.005                    // 半个百分点的一个核
+        case .memory: floor = 1_048_576
+        case .gpu: floor = 0.0005
+        case .disk: floor = 1
+        }
+        return (consumers ?? [])
+            .filter { $0.amount(resource) >= floor }
+            .sorted { a, b in
+                let x = a.amount(resource), y = b.amount(resource)
+                return x != y ? x > y : a.name < b.name
+            }
+            .prefix(limit)
+            .map { $0 }
     }
 }
 
@@ -58,7 +117,7 @@ struct Machine: Identifiable, Equatable {
 
 // MARK: - 本机
 
-/// 读这台 Mac 自己的 CPU、内存、磁盘。都是系统公开的计数器，不需要任何权限。
+/// 读这台 Mac 自己的 CPU、GPU、内存、磁盘。都是系统公开的计数器，不需要任何权限。
 struct LocalSampler {
     private var previous: (busy: UInt32, total: UInt32)?
     private var lastCPU: Double?
@@ -93,7 +152,23 @@ struct LocalSampler {
         var loads = [Double](repeating: 0, count: 3)
         if getloadavg(&loads, 3) > 0 { stats.load = loads[0] }
         stats.cores = ProcessInfo.processInfo.activeProcessorCount
+        stats.gpus = Self.gpus()
         return stats
+    }
+
+    /// 显卡驱动自己报的「忙碌百分比」和它占用的内存（「活动监视器」的 GPU 历史读的也是这个）。
+    /// Apple 芯片的 GPU 和内存共用，没有单独的显存总量。
+    static func gpus() -> [GPUUsage] {
+        var result: [GPUUsage] = []
+        GPURegistry.forEachAccelerator { service in
+            guard let stats = GPURegistry.property(service, "PerformanceStatistics") as? [String: Any],
+                  let busy = (stats["Device Utilization %"] as? NSNumber)?.doubleValue else { return }
+            let used = (stats["In use system memory"] as? NSNumber)?.uint64Value
+                ?? (stats["vramUsedBytes"] as? NSNumber)?.uint64Value ?? 0
+            let total = (stats["vramTotalBytes"] as? NSNumber)?.uint64Value ?? 0
+            result.append(GPUUsage(utilization: min(1, max(0, busy / 100)), memoryUsed: used, memoryTotal: total))
+        }
+        return result
     }
 
     /// 开机以来 CPU 忙 / 总共走过的「滴答」数；两次相减就是这段时间的占用率。
@@ -145,6 +220,175 @@ struct LocalSampler {
     }
 }
 
+/// 在系统的设备目录（IORegistry）里找显卡。只读。
+enum GPURegistry {
+    static func forEachAccelerator(_ body: (io_registry_entry_t) -> Void) {
+        var iterator: io_iterator_t = 0
+        // 第一个参数 0 就是默认端口（新旧系统上的常量名不一样）。
+        guard IOServiceGetMatchingServices(0, IOServiceMatching("IOAccelerator"), &iterator) == KERN_SUCCESS else { return }
+        defer { IOObjectRelease(iterator) }
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            body(service)
+            IOObjectRelease(service)
+        }
+    }
+
+    static func property(_ entry: io_registry_entry_t, _ key: String) -> Any? {
+        IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+    }
+
+    /// 每个用着 GPU 的连接：哪个进程开的、到现在一共占了 GPU 多少纳秒。
+    /// Apple 芯片上才有这个数；读不到就是空的。
+    static func clients() -> [(id: UInt64, pid: Int32, name: String, nanoseconds: UInt64)] {
+        var result: [(UInt64, Int32, String, UInt64)] = []
+        forEachAccelerator { service in
+            var children: io_iterator_t = 0
+            guard IORegistryEntryGetChildIterator(service, kIOServicePlane, &children) == KERN_SUCCESS else { return }
+            defer { IOObjectRelease(children) }
+            while case let child = IOIteratorNext(children), child != 0 {
+                defer { IOObjectRelease(child) }
+                guard IOObjectConformsTo(child, "IOUserClient") != 0,
+                      let usage = property(child, "AppUsage") as? [[String: Any]],
+                      let creator = property(child, "IOUserClientCreator") as? String,
+                      let owner = parseCreator(creator) else { continue }
+                var id: UInt64 = 0
+                guard IORegistryEntryGetRegistryEntryID(child, &id) == KERN_SUCCESS else { continue }
+                let nanoseconds = usage.reduce(UInt64(0)) { $0 &+ (($1["accumulatedGPUTime"] as? NSNumber)?.uint64Value ?? 0) }
+                result.append((id, owner.pid, owner.name, nanoseconds))
+            }
+        }
+        return result
+    }
+
+    /// 「pid 123, Safari」→ (123, "Safari")
+    static func parseCreator(_ text: String) -> (pid: Int32, name: String)? {
+        guard text.hasPrefix("pid "), let comma = text.firstIndex(of: ",") else { return nil }
+        guard let pid = Int32(text[text.index(text.startIndex, offsetBy: 4)..<comma].trimmingCharacters(in: .whitespaces)) else { return nil }
+        return (pid, text[text.index(after: comma)...].trimmingCharacters(in: .whitespaces))
+    }
+}
+
+/// 本机各程序占了多少 CPU、GPU、内存、磁盘读写。只在点开本机详情时才统计。
+/// 程序列表用系统自带的 ps（它能看到所有进程）；内存和磁盘读写对你自己的进程再用系统的计数细算一遍。
+/// 同一个应用的多个进程（比如浏览器的各个标签页）算在一起。
+struct ProcessSampler {
+    private var lastTime: Date?
+    private var lastDisk: [Int32: (read: UInt64, written: UInt64)] = [:]
+    private var lastGPU: [UInt64: UInt64] = [:]
+    private var names: [String: String] = [:]
+
+    /// 第一次调用只记下起点，返回 nil；之后每次给出各程序这段时间的用量。两次间隔太短（不到 1 秒）也返回 nil。
+    mutating func sample(now: Date = Date()) -> [UsageEntry]? {
+        if let lastTime, now.timeIntervalSince(lastTime) < 1 { return nil }
+        guard let listing = Self.runPS() else { return nil }
+        let rows = Self.parsePS(listing)
+        let clients = GPURegistry.clients()
+        let seconds = lastTime.map { now.timeIntervalSince($0) }
+
+        var entries: [String: UsageEntry] = [:]
+        var nameOf: [Int32: String] = [:]
+        var disk: [Int32: (read: UInt64, written: UInt64)] = [:]
+        for row in rows where row.path != "/bin/ps" {   // 统计时临时开的 ps 不算
+            let name = displayName(row.path)
+            nameOf[row.pid] = name
+            var entry = entries[name] ?? UsageEntry(name: name)
+            entry.cpu += max(0, row.cpu) / 100
+            var memory = row.rss * 1024
+            if let usage = Self.usage(row.pid) {
+                memory = usage.footprint
+                disk[row.pid] = (usage.read, usage.written)
+                if let seconds, let old = lastDisk[row.pid], usage.read >= old.read, usage.written >= old.written {
+                    entry.diskRead += Double(usage.read - old.read) / seconds
+                    entry.diskWrite += Double(usage.written - old.written) / seconds
+                }
+            }
+            entry.memory += memory
+            entry.processes += 1
+            entries[name] = entry
+        }
+        var gpu: [UInt64: UInt64] = [:]
+        for client in clients {
+            gpu[client.id] = client.nanoseconds
+            guard let seconds, let old = lastGPU[client.id], client.nanoseconds >= old else { continue }
+            let name = nameOf[client.pid] ?? client.name
+            entries[name, default: UsageEntry(name: name)].gpu = (entries[name]?.gpu ?? 0) + Double(client.nanoseconds - old) / (seconds * 1e9)
+        }
+        let ready = lastTime != nil
+        lastTime = now
+        lastDisk = disk
+        lastGPU = gpu
+        guard ready else { return nil }
+        return entries.values.sorted { $0.name < $1.name }
+    }
+
+    private mutating func displayName(_ path: String) -> String {
+        if let known = names[path] { return known }
+        let name = Self.programName(path)
+        if names.count > 4000 { names.removeAll() }
+        names[path] = name
+        return name
+    }
+
+    /// 可执行文件的路径 → 显示的名字：在某个 .app 里面的，算作那个应用（用访达里显示的名字）；其余用文件名。
+    static func programName(_ path: String) -> String {
+        if let range = path.range(of: ".app/") ?? (path.hasSuffix(".app") ? path.range(of: ".app", options: .backwards) : nil) {
+            let bundle = String(path[..<range.lowerBound]) + ".app"
+            let fallback = (bundle as NSString).lastPathComponent.replacingOccurrences(of: ".app", with: "")
+            guard FileManager.default.fileExists(atPath: bundle) else { return fallback }
+            var shown = FileManager.default.displayName(atPath: bundle)
+            if shown.hasSuffix(".app") { shown.removeLast(4) }
+            return shown.isEmpty ? fallback : shown
+        }
+        let last = (path as NSString).lastPathComponent
+        return last.isEmpty ? path : last
+    }
+
+    /// ps 的输出：「进程号 CPU% 常驻内存KB 可执行文件路径」，路径里可能有空格。
+    static func parsePS(_ text: String) -> [(pid: Int32, cpu: Double, rss: UInt64, path: String)] {
+        var rows: [(Int32, Double, UInt64, String)] = []
+        for line in text.split(separator: "\n") {
+            var fields: [Substring] = []
+            var rest = line[...]
+            for _ in 0..<3 {
+                rest = rest.drop { $0 == " " }
+                guard let space = rest.firstIndex(of: " ") else { break }
+                fields.append(rest[..<space])
+                rest = rest[space...]
+            }
+            let path = rest.drop { $0 == " " }
+            guard fields.count == 3, let pid = Int32(fields[0]), let cpu = Double(fields[1]), let rss = UInt64(fields[2]),
+                  !path.isEmpty else { continue }
+            rows.append((pid, cpu, rss, String(path)))
+        }
+        return rows
+    }
+
+    static func runPS() -> String? {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/ps")
+        task.arguments = ["-axo", "pid=,pcpu=,rss=,comm="]
+        task.environment = ["LC_ALL": "C"]   // 小数点固定是「.」
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = FileHandle.nullDevice
+        do { try task.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        guard task.terminationStatus == 0 else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// 你自己的进程才读得到：实际占用的内存（和「活动监视器」的「内存」一列同一个数）、累计读写了多少字节。
+    static func usage(_ pid: Int32) -> (footprint: UInt64, read: UInt64, written: UInt64)? {
+        var info = rusage_info_v4()
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
+        }
+        guard result == 0 else { return nil }
+        return (info.ri_phys_footprint, info.ri_diskio_bytesread, info.ri_diskio_byteswritten)
+    }
+}
+
 // MARK: - 服务器
 
 /// 把服务器那头回传的文字一行行喂进来，收齐一轮就给出一份数据。
@@ -153,6 +397,10 @@ struct RemoteStatsParser {
     private var stats = MachineStats()
     private var disks: [DiskUsage] = []
     private var gpus: [GPUUsage] = []
+    private var users: [UsageEntry] = []
+    private var gpuUsers: [UsageEntry] = []
+    private var lastUsers: [UsageEntry]?
+    private var lastGPUUsers: [UsageEntry]?
 
     mutating func feed(_ rawLine: String) -> MachineStats? {
         let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -162,6 +410,8 @@ struct RemoteStatsParser {
         case "@tick":
             disks = []
             gpus = []
+            users = []
+            gpuUsers = []
         case "cpu":
             // /proc/stat 第一行：user nice system idle iowait irq softirq steal …
             let values = parts.dropFirst().compactMap { UInt64($0) }
@@ -198,26 +448,109 @@ struct RemoteStatsParser {
             guard numbers.count >= 3, let used = numbers[1], let total = numbers[2] else { break }
             gpus.append(GPUUsage(utilization: min(1, max(0, (numbers[0] ?? 0) / 100)),
                                  memoryUsed: UInt64(max(0, used) * 1_048_576), memoryTotal: UInt64(max(0, total) * 1_048_576)))
+        case "uu":
+            // uu <用户> <用了几个核> <常驻内存 KB> <进程数>
+            guard parts.count >= 5, let cores = Double(parts[2]), let kb = UInt64(parts[3]) else { break }
+            users.append(UsageEntry(name: Self.userName(parts[1]), cpu: max(0, cores), memory: kb * 1024, processes: Int(parts[4]) ?? 0))
+        case "@users":
+            lastUsers = users
+            users = []
+        case "gu":
+            // gu <用户> <显存 MiB> <各卡占用%之和，读不到是 -> <卡号,卡号，没有是 ->
+            guard parts.count >= 5, let mib = Double(parts[2]) else { break }
+            let cards = parts[4] == "-" ? [] : parts[4].split(separator: ",").compactMap { Int($0) }
+            gpuUsers.append(UsageEntry(name: Self.userName(parts[1]), gpu: Double(parts[3]).map { max(0, $0) / 100 },
+                                       gpuMemory: UInt64(max(0, mib) * 1_048_576), gpuCards: cards))
         case "@slow":
             stats.disks = disks
             stats.gpus = gpus
+            lastGPUUsers = gpuUsers
+            gpuUsers = []
         case "@end":
+            stats.consumers = mergedUsers()
             return stats
         default:
             break
         }
         return nil
     }
+
+    /// 进程的主人在系统里找不到（比如容器里跑的程序）时，服务器那头写的是「?」。
+    static func userName(_ raw: String) -> String { raw == "?" ? "未知用户" : raw }
+
+    /// 各用户的 CPU / 内存（10 秒一报）和显卡（30 秒一报）合到一起。
+    private func mergedUsers() -> [UsageEntry]? {
+        // 各用户的 CPU / 内存报过一次才算统计出来了（第一轮就会报）。
+        guard lastUsers != nil else { return nil }
+        var merged: [String: UsageEntry] = [:]
+        for user in lastUsers ?? [] { merged[user.name] = user }
+        for user in lastGPUUsers ?? [] {
+            var entry = merged[user.name] ?? UsageEntry(name: user.name)
+            entry.gpu = user.gpu
+            entry.gpuMemory = user.gpuMemory
+            entry.gpuCards = user.gpuCards
+            merged[user.name] = entry
+        }
+        return merged.values.sorted { $0.name < $1.name }
+    }
 }
 
 /// 和一台服务器之间的一条 SSH 连接。用的是系统自带的 ssh 和你 ~/.ssh/config 里已有的配置，
 /// 只跑一段只读的小脚本（读 /proc、df、nvidia-smi），不在服务器上写任何东西。
 final class RemoteLink {
-    /// 在服务器上循环执行：每 5 秒报一次 CPU / 内存，每 30 秒报一次磁盘和显卡。
+    /// 在服务器上循环执行：每 5 秒报一次 CPU / 内存，每 10 秒报一次各用户占的 CPU / 内存
+    /// （读 /proc 里每个进程的计数，隔 1 秒读两次相减），每 30 秒报一次磁盘、显卡和各用户占的显卡。
     /// 最多跑一小时就自己退出（浮窗会自动重连），这样即使连接异常断开也不会留下常驻进程。
     static let script = """
     export LC_ALL=C
     n=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo)
+    hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+    pg=$(getconf PAGESIZE 2>/dev/null || echo 4096)
+    owners() { ps -eo pid=,user:32= 2>/dev/null | sed 's/^/u /'; }
+    users() {
+      {
+        owners
+        echo "t $(cut -d ' ' -f 1 /proc/uptime)"
+        cat /proc/[0-9]*/stat 2>/dev/null | sed 's/^/a /'
+        sleep 1
+        echo "t $(cut -d ' ' -f 1 /proc/uptime)"
+        cat /proc/[0-9]*/stat 2>/dev/null | sed 's/^/b /'
+      } | awk -v hz="$hz" -v pg="$pg" '
+        $1 == "u" { owner[$2] = $3; next }
+        $1 == "t" { if (t0 == "") t0 = $2; else t1 = $2; next }
+        {
+          pid = $2; s = $0; sub(/^.*\\) /, "", s); split(s, f, " ")
+          t = f[12] + f[13]
+          if ($1 == "a") { first[pid] = t; next }
+          if (!(pid in owner)) next
+          u = owner[pid]
+          if ((pid in first) && t > first[pid]) ticks[u] += t - first[pid]
+          rss[u] += f[22] * pg
+          procs[u]++
+        }
+        END {
+          w = t1 - t0
+          if (w <= 0) w = 1
+          for (u in procs) printf "uu %s %.2f %.0f %d\\n", u, ticks[u] / hz / w, rss[u] / 1024, procs[u]
+        }'
+      echo "@users"
+    }
+    gpuusers() {
+      {
+        owners
+        nvidia-smi --query-gpu=index,uuid --format=csv,noheader 2>/dev/null | sed 's/^/i /'
+        nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits 2>/dev/null | sed 's/^/c /'
+        nvidia-smi pmon -c 1 -s u 2>/dev/null | sed 's/^/p /'
+      } | awk '
+        function who(pid) { return (pid in owner) ? owner[pid] : "?" }
+        function addcard(u, c) { if (c == "" || ((u, c) in on)) return; on[u, c] = 1; cards[u] = (cards[u] == "") ? c : cards[u] "," c }
+        { gsub(/,/, " ") }
+        $1 == "u" { owner[$2] = $3; next }
+        $1 == "i" { card[$3] = $2; next }
+        $1 == "c" && $3 ~ /^[0-9]+$/ { u = who($3); mem[u] += ($4 ~ /^[0-9]+$/) ? $4 : 0; addcard(u, card[$2]); next }
+        $1 == "p" && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ { u = who($3); mem[u] += 0; addcard(u, $2); if ($5 ~ /^[0-9]+$/) { sm[u] += $5; busy[u] = 1 } }
+        END { for (u in mem) printf "gu %s %d %s %s\\n", u, mem[u], (u in busy) ? sm[u] : "-", (cards[u] == "") ? "-" : cards[u] }'
+    }
     head -n 1 /proc/stat
     sleep 1
     i=0
@@ -227,17 +560,23 @@ final class RemoteLink {
       echo "ncpu $n"
       echo "load $(cat /proc/loadavg)"
       grep -E '^(MemTotal|MemAvailable):' /proc/meminfo
+      pause=5
+      if [ $((i % 2)) -eq 0 ]; then
+        users
+        pause=4
+      fi
       if [ $((i % 6)) -eq 0 ]; then
         echo "home $(df -kP "$HOME" 2>/dev/null | awk 'NR==2 {print $6}')"
         df -kP -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk 'NR>1 && $2 > 0 {print "disk", $2, $3, $4, $6}'
         if command -v nvidia-smi >/dev/null 2>&1; then
           nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | sed 's/^/gpu /'
+          gpuusers
         fi
         echo "@slow"
       fi
       echo "@end"
       i=$((i+1))
-      sleep 5
+      sleep $pause
     done
 
     """
@@ -449,14 +788,18 @@ final class SystemMonitor: ObservableObject {
         }
     }
     var onEnabledChange: ((Bool) -> Void)?
-    /// 调试截图用：所有机器都展开详情。
-    var debugExpandAll = false
+    /// 调试截图用：一打开就展开的详情（机器 → 看哪一样）。
+    var debugExpanded: [String: MonitorResource] = [:]
 
     private let servers: [Server]
     private let queue = DispatchQueue(label: "local.floattodo.system", qos: .utility)
     private var timer: DispatchSourceTimer?
     private var links: [RemoteLink] = []
     private let isDemo: Bool
+    // 下面三个只在 queue 上读写。
+    private var wantsPrograms = false
+    private var programs = ProcessSampler()
+    private var lastPrograms: [UsageEntry]?
 
     init(servers: [Server], enabled: Bool) {
         self.servers = servers
@@ -491,7 +834,11 @@ final class SystemMonitor: ObservableObject {
         source.schedule(deadline: .now(), repeating: .seconds(3), leeway: .milliseconds(500))
         source.setEventHandler { [weak self] in
             let now = Date()
-            let stats = sampler.sample(now: now)
+            var stats = sampler.sample(now: now)
+            if let self, self.wantsPrograms {
+                if let fresh = self.programs.sample(now: now) { self.lastPrograms = fresh }
+                stats.consumers = self.lastPrograms
+            }
             ticks += 1
             if ticks % 4 == 0 { self?.links.forEach { $0.checkHealth(now: now) } }
             DispatchQueue.main.async { self?.update(Self.localID, link: .local, stats: stats, at: now) }
@@ -515,6 +862,28 @@ final class SystemMonitor: ObservableObject {
         links.forEach { $0.stop() }
         links = []
         if !isDemo { machines = [] }
+    }
+
+    /// 本机的详情点开时才统计各程序（要跑一下 ps），收起就停。
+    func setShowsPrograms(_ on: Bool) {
+        guard !isDemo else { return }
+        queue.async {
+            guard self.wantsPrograms != on else { return }
+            self.wantsPrograms = on
+            self.programs = ProcessSampler()
+            self.lastPrograms = nil
+            // 先记下起点，下一次（3 秒内）就有数了。
+            if on { _ = self.programs.sample() }
+        }
+    }
+
+    /// 调试截图用：把每台机器都展开成 resource 那一样（示例数据用预先挑好的几样）。
+    func debugExpand(_ resource: MonitorResource?) {
+        if isDemo, resource == nil {
+            debugExpanded = Self.demoExpanded
+        } else {
+            debugExpanded = Dictionary(uniqueKeysWithValues: machines.map { ($0.id, resource ?? .cpu) })
+        }
     }
 
     /// 电脑睡醒后调用。

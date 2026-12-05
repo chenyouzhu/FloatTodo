@@ -7,6 +7,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { spawn } = require('child_process');
 const due = require('../src/core/due');
 const store = require('../src/core/store');
 const plan = require('../src/core/plan');
@@ -23,6 +24,7 @@ const { TodoStore, quickEntry, DEFAULT_CATEGORIES, dueState } = store;
 
 let passed = 0;
 const failures = [];
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function check(ok, message) {
   if (ok) passed += 1;
   else failures.push(message);
@@ -673,6 +675,61 @@ async function main() {
       '资源：没有磁盘数据的那几轮沿用上一次的磁盘和显卡（Windows 的 \\r\\n 换行也认）');
     check(parser.feed('乱七八糟 的 一行') === null && parser.feed('') === null, '资源：看不懂的行直接跳过');
 
+    // 各用户的用量：CPU / 内存 10 秒一报，显卡 30 秒一报，合在一起
+    check(parser.feed('@end').consumers === null, '资源：还没报过各用户时，详情里显示「正在统计」');
+    ['@tick 2', 'uu alice 63.50 398458880 12', 'uu bob 0.30 1048576 3', 'uu root 0.00 20480 210', 'uu 坏行 x 1 1', '@users',
+      'gu alice 40960 180 0,1', 'gu ? 512 - 2', 'gu bob 0 - -', '@slow'].forEach((line) => parser.feed(line));
+    const users = parser.feed('@end').consumers || [];
+    const alice = users.find((u) => u.name === 'alice');
+    check(users.length === 4 && alice && alice.cpu === 63.5 && alice.memory === 398458880 * 1024 && alice.processes === 12
+      && alice.gpuMemory === 40960 * 1048576 && eq(alice.gpuCards, [0, 1]) && alice.gpu === 1.8, '资源：各用户的 CPU、内存、显卡读对了，按用户合到一起');
+    check(users.some((u) => u.name === '未知用户' && u.gpuMemory === 512 * 1048576 && u.gpu === null && u.cpu === 0),
+      '资源：显卡上找不到主人的进程算作「未知用户」，读不到占用率时不瞎写 0%');
+    const us = { ...system.emptyStats(), consumers: users };
+    check(eq(system.topConsumers(us, 'cpu').map((u) => u.name), ['alice', 'bob']), '资源：按 CPU 排，几乎不占的不列');
+    check(eq(system.topConsumers(us, 'memory').map((u) => u.name), ['alice', 'bob', 'root']) && system.topConsumers(us, 'memory', 1).length === 1,
+      '资源：按内存排，只列前几个');
+    check(eq(system.topConsumers(us, 'gpu').map((u) => u.name), ['alice', '未知用户']), '资源：显卡按显存排');
+    ['@tick 3', 'cpu  1400 0 600 9600 600 0 0 0 0 0'].forEach((line) => parser.feed(line));
+    check((parser.feed('@end').consumers || []).length === 4, '资源：没报各用户的那几轮沿用上一次的');
+    ['@tick 4', '@users'].forEach((line) => parser.feed(line));
+    const after = (parser.feed('@end').consumers || []).find((u) => u.name === 'alice');
+    check(!!after && after.cpu === 0 && after.gpuMemory > 0, '资源：新一轮各用户的 CPU 换掉旧的，显卡沿用到下次报');
+    check(system.REMOTE_SCRIPT.includes('@users') && system.REMOTE_SCRIPT.includes('pmon') && !/\bdu\b/.test(system.REMOTE_SCRIPT)
+      && system.REMOTE_SCRIPT.includes('sub(/^.*\\) /'), '资源：服务器脚本统计各用户，不按人算磁盘（反斜杠原样送过去）');
+
+    // 本机各程序
+    check(system.programName('/Applications/某某浏览器.app/Contents/Frameworks/X.framework/Helpers/Helper (Renderer).app/Contents/MacOS/Helper') === '某某浏览器'
+      && system.programName('/usr/libexec/abcd') === 'abcd' && system.programName('chrome#12') === 'chrome' && system.programName('C:\\x\\Code.exe') === 'Code',
+    '资源：应用里的辅助进程算到应用头上；Windows 的进程名去掉编号');
+    const psRows = system.parsePS('  1   0.0  1234 /sbin/launchd\n123 12.5 2048 /Applications/A B.app/Contents/MacOS/A B\n坏 行\n');
+    check(psRows.length === 2 && psRows[1].pid === 123 && psRows[1].cpu === 12.5 && psRows[1].file === '/Applications/A B.app/Contents/MacOS/A B',
+      '资源：ps 的输出读对了（路径里可以有空格）');
+    const fromPS = system.programsFromPS('1 50.0 1000 /Applications/A.app/Contents/MacOS/A\n2 25.0 3000 /Applications/A.app/Contents/Helper.app/x\n3 1 1 /bin/ps\n');
+    check(fromPS.length === 1 && fromPS[0].name === 'A' && fromPS[0].cpu === 0.75 && fromPS[0].memory === 4000 * 1024 && fromPS[0].processes === 2,
+      '资源：同一个应用的多个进程算在一起，临时开的 ps 不算');
+
+    // Windows 的性能计数
+    const cp = new system.CounterParser();
+    const luid = 'luid_0x00000000_0x0000D1E3_phys_0';
+    const feedAll = (lines) => { let r = null; for (const l of lines) r = cp.feed(l) || r; return r; };
+    const counted = feedAll([`g\tpid_100_${luid}_eng_0_engtype_3D\t30`, `g\tpid_200_${luid}_eng_0_engtype_3D\t12.5`,
+      `g\tpid_200_${luid}_eng_3_engtype_VideoDecode\t40`, `m\t${luid}\t1073741824\t0`, 'g\t乱写的\t5', '@end\r']);
+    check(counted && counted.gpus.length === 1 && counted.gpus[0].utilization === 0.425 && counted.gpus[0].memoryUsed === 1073741824 && counted.programs === null,
+      '资源：Windows 的 GPU 占用 = 最忙的那个引擎（各进程加起来），显存读对了；没读各程序时不给');
+    const withPrograms = feedAll([`g\tpid_100_${luid}_eng_0_engtype_3D\t30`, `g\tpid_200_${luid}_eng_3_engtype_VideoDecode\t40`,
+      `g\tpid_200_${luid}_eng_0_engtype_3D\t12.5`, '@programs', 'p\t100\tchrome\t150\t500000000\t1000\t0', 'p\t101\tchrome#1\t50\t300000000\t0\t2000',
+      'p\t200\tvlc\t20\t100000000\t5000000\t0', 'p\t0\t_Total\t800\t0\t0\t0', 'p\t坏\t行', '@end']);
+    const chrome = withPrograms && (withPrograms.programs || []).find((p) => p.name === 'chrome');
+    const vlc = withPrograms && (withPrograms.programs || []).find((p) => p.name === 'vlc');
+    check(withPrograms && withPrograms.programs.length === 2 && chrome && chrome.cpu === 2 && chrome.memory === 800000000 && chrome.processes === 2
+      && chrome.diskRead === 1000 && chrome.diskWrite === 2000 && chrome.gpu === 0.3 && vlc && vlc.gpu === 0.4,
+    '资源：Windows 的各程序：同名进程合在一起，CPU 按核数，GPU 取它最忙的那个引擎');
+    const ps1 = system.countersScript(4242, true);
+    check(ps1.includes('$parent = 4242') && ps1.includes('$programs = $true') && ps1.includes('"g`t"') && ps1.includes('Win32_PerfFormattedData_PerfProc_Process')
+      && system.countersScript(1, false).includes('$programs = $false') && !/Set-|Remove-|New-Item|Out-File|>\s*\S/.test(ps1.replace(/2>\$null/g, '')),
+    '资源：Windows 的小助手只读计数（类名不随系统语言变）');
+
     // 本机读数
     const sampler = new system.LocalSampler();
     const a = sampler.sample();
@@ -762,14 +819,63 @@ async function main() {
     const sec = mview.systemSection(machines, now, { localBase: 1024 });
     const row = (id) => sec.rows.find((r) => r.id === id);
     check(sec.title === '资源监控' && sec.rows.length === 5, '资源：一台机器一行');
-    check(eq(row('local').gauges.map((g) => g.text), ['23%', '69%', '61%']) && row('local').gauges[2].label === '磁盘', '资源：每行 CPU、内存、磁盘三个数');
+    check(eq(row('local').gauges.map((g) => g.text), ['23%', '31%', '69%', '61%']) && eq(row('local').gauges.map((g) => g.res), ['cpu', 'gpu', 'memory', 'disk'])
+      && row('local').gauges[3].label === '磁盘', '资源：本机一行 CPU、GPU、内存、磁盘四个数');
+    check(eq(row('b').gauges.map((g) => g.res), ['cpu', 'memory', 'disk']) && row('c').gpu && !row('c').gauges.some((g) => g.res === 'gpu'),
+      '资源：服务器三个数，显卡单独一行');
     check(row('b').gauges[2].label === '/home' && row('b').gauges[2].level === 'red' && row('b').gauges[0].level === 'orange',
       '资源：服务器显示主目录所在的盘；占用越高颜色越警示');
-    check(row('c').stale && row('c').details[0].text.includes('秒前') && row('c').gpu === 'GPU 35% · 显存 3 GB / 12 GB', '资源：服务器的数据超过 20 秒没更新就变灰；有显卡的多一行');
+    check(row('c').stale && row('c').details.cpu[0].text.includes('秒前') && row('c').details.gpu[0].text.includes('秒前')
+      && row('c').gpu === 'GPU 35% · 显存 3 GB / 12 GB', '资源：服务器的数据超过 20 秒没更新就变灰；有显卡的多一行');
     check(row('d').note === '连不上：连接超时' && !row('d').gauges, '资源：连不上时写原因');
-    check(row('b').details.filter((d) => d.disk).map((d) => d.disk).join(',') === '/home,/data,/', '资源：详情里主目录的盘排第一，其余按占用从高到低');
+    check(row('b').details.disk.filter((d) => d.disk).map((d) => d.disk).join(',') === '/home,/data,/', '资源：详情里主目录的盘排第一，其余按占用从高到低');
+    check(!row('b').details.disk.some((d) => d.entry || d.caption) && row('b').details.gpu === null, '资源：服务器的磁盘只看容量，不按人算；没有显卡就没有显卡详情');
+    const lineText = (lines) => lines.filter((d) => d.entry).map((d) => [d.entry, d.secondary, d.primary].join('|'));
+    check(eq(lineText(row('b').details.cpu), ['alice|64 核|45%', 'bob|32 核|22%', 'carol|12 核|8.3%', 'root|0.6 核|0.4%'])
+      && row('b').details.cpu.some((d) => d.caption === '占得最多的用户'), '资源：服务器 CPU 详情列出各用户（用了几个核、占整台的百分之几）');
+    check(eq(lineText(row('c').details.gpu), ['dave|35% · 卡 0|3 GB']) && row('c').details.gpu.some((d) => d.caption === '在用显卡的用户'),
+      '资源：服务器显卡详情列出各用户的显存、占用和卡号');
+    check(eq(lineText(row('local').details.gpu), ['桌面窗口管理器||14%', '浏览器||12%', '照片||4.0%', '浮窗待办||0.3%'])
+      && row('local').details.gpu[0].text === 'GPU 31% · 占用显存 2.4 GB', '资源：本机 GPU 详情列出各程序');
+    check(eq(lineText(row('local').details.memory).slice(0, 2), ['浏览器|19%|3 GB', '桌面窗口管理器|5.0%|820 MB']), '资源：本机内存详情列出各程序');
+    check(eq(lineText(row('local').details.disk), ['照片|读 8.4 MB/s|写 0', '浏览器|读 1.2 MB/s|写 300 KB/s']), '资源：本机磁盘详情列出在读写的程序');
+    const waiting = mview.machineRow({ ...machines[2], stats: { ...machines[2].stats, consumers: null } }, now, 1024);
+    check(waiting.details.cpu.some((d) => d.text === '正在统计各用户…') && eq(lineText(waiting.details.cpu), []), '资源：各用户还没统计出来时说一声');
+    const idle = mview.machineRow({ ...machines[0], stats: { ...machines[0].stats, consumers: [] } }, now, 1024);
+    check(idle.details.cpu.some((d) => d.text === '没有程序明显占用 CPU' && d.quiet), '资源：没有程序占用时也说一声');
+    check(mview.shareText(0.0004) === '<0.1%' && mview.shareText(0.0834) === '8.3%' && mview.shareText(0.45) === '45%' && mview.coresText(0.05) === '<0.1 核'
+      && mview.coresText(1.26) === '1.3 核' && mview.coresText(64.2) === '64 核' && mview.rateText(0) === '0' && mview.rateText(1200000) === '1.2 MB/s' && mview.rateText(300000) === '300 KB/s' && mview.rateText(3e9) === '3 GB/s',
+    '资源：详情里的数字写法');
     const folded = mview.systemSection(machines, now, { folded: true });
-    check(folded.rows.length === 0 && folded.title === '资源监控 · CPU 23% · 内存 69% · 磁盘 61%', '资源：折叠时把本机的三个数写在标题上');
+    check(folded.rows.length === 0 && folded.title === '资源监控 · CPU 23% · GPU 31% · 内存 69% · 磁盘 61%', '资源：折叠时把本机的几个数写在标题上');
+
+    // 监控器：Windows 的小助手（换成假的）和 ps
+    const fakeCounters = path.join(__dirname, 'fake-counters.js');
+    const counters = new system.WinCounters({
+      spawnHelper: (script) => spawn(process.execPath, [fakeCounters].concat(script.includes('$programs = $true') ? ['programs'] : []),
+        { stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }),
+    });
+    const mon = new system.SystemMonitor({ enabled: true, interval: 200, counters });
+    const localStats = () => mon.machines.find((m) => m.id === 'local').stats;
+    await sleep(900);
+    check(localStats().gpus.length === 2 && system.gpuFraction(localStats()) === 0.425 && localStats().consumers === null,
+      '资源：Windows 本机读到 GPU（各程序没点开时不统计）');
+    mon.setShowsPrograms(true);
+    await sleep(900);
+    check((localStats().consumers || []).some((p) => p.name === 'chrome' && p.cpu === 2), '资源：点开本机详情后读到各程序');
+    mon.setShowsPrograms(false);
+    await sleep(500);
+    check(localStats().consumers === null && !counters.programs, '资源：收起后不再统计各程序');
+    mon.stop();
+    check(!counters.child, '资源：关掉监控时小助手也关掉');
+    if (process.platform !== 'win32') {
+      const psMon = new system.SystemMonitor({ enabled: true, interval: 300 });
+      psMon.setShowsPrograms(true);
+      await sleep(1500);
+      const list = psMon.machines.find((m) => m.id === 'local').stats.consumers || [];
+      check(list.length > 5 && list.every((p) => p.cpu >= 0 && p.memory >= 0 && p.processes > 0), `资源：Mac 上开发时用 ps 读到各程序（${list.length} 个）`);
+      psMon.stop();
+    }
   }
 
   // ---------------------------------------------------------------- AI 对话

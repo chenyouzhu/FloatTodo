@@ -9,7 +9,8 @@
 //   --uitest               模拟点击和打字，把界面从头到尾测一遍；加 --ai-key <假 key> --ai-endpoint <本机地址> 连 AI 安排一起测
 // 截图和界面测试时「AI 对话」「资源监控」默认不开，要看的话：
 //   --ai-demo 显示几行示例；--ai-home <文件夹> 读一份模拟的用户目录；--ai-live 读这台电脑上真实的记录
-//   --sys-demo 显示示例；--sys-local 只看本机；--sys-live 连真实的服务器；--sys-expand 每台机器都展开详情
+//   --sys-demo 显示示例；--sys-local 只看本机；--sys-live 连真实的服务器；
+//   --sys-expand [cpu|gpu|memory|disk] 一打开就展开详情（示例数据不写哪一样时，各台展开不同的）
 
 const { app, BrowserWindow, Tray, Menu, ipcMain, globalShortcut, nativeImage, screen, shell, safeStorage, nativeTheme, powerMonitor, net } = require('electron');
 const fs = require('fs');
@@ -46,7 +47,7 @@ const test = {
   sysDemo: flag('--sys-demo'),
   sysLocal: flag('--sys-local'),
   sysLive: flag('--sys-live'),
-  sysExpand: flag('--sys-expand'),
+  sysExpand: flag('--sys-expand') ? (option('--sys-expand') || '') : null,
 };
 const testing = !!(test.snapshot || test.uitest);
 
@@ -434,9 +435,23 @@ function stopMonitors() {
   if (systemMonitor) systemMonitor.stop();
 }
 
+/** 本机的详情开着、这一栏也没折叠时，才统计各程序。 */
+let programsWanted = false;
+function applyPrograms() {
+  if (systemMonitor) systemMonitor.setShowsPrograms(programsWanted && !settings.foldSystem && systemMonitor.visible);
+}
+
+/** 截图用：--sys-expand 时一打开就展开哪些。 */
+function expandForTest() {
+  if (test.sysExpand == null || !systemMonitor) return null;
+  if (test.sysDemo && !system.RESOURCES.includes(test.sysExpand)) return { ...system.DEMO_EXPANDED };
+  const res = system.RESOURCES.includes(test.sysExpand) ? test.sysExpand : 'cpu';
+  return Object.fromEntries(systemMonitor.machines.map((m) => [m.id, res]));
+}
+
 function monitorsView() {
   const now = Date.now();
-  const view = { ai: null, system: null, expandAll: test.sysExpand };
+  const view = { ai: null, system: null, expand: expandForTest() };
   if (aiMonitor && aiMonitor.visible) {
     view.ai = monitorView.aiSection(aiMonitor.rows, now, { folded: !!settings.foldAI, collapsed: !!settings.collapsed });
   }
@@ -479,6 +494,7 @@ function setShowSystem(on) {
   settings.showSystem = !!on;
   saveSettings();
   systemMonitor.setEnabled(!!on);
+  applyPrograms();
 }
 
 /** 服务器列表是数据文件夹里的 servers.json：每台一个名字加一个 ssh 主机名。改完重新打开浮窗待办生效。 */
@@ -632,8 +648,11 @@ const actions = {
     else if (which === 'system') settings.foldSystem = !!on;
     else return;
     saveSettings();
+    applyPrograms();
     pushMonitors();
   },
+  // 浮窗里本机的详情开着 / 收起了。
+  sysPrograms(on) { programsWanted = !!on; applyPrograms(); },
   aiOpen: (id) => aiMonitor && aiMonitor.open(String(id)),
   aiAckAll: () => aiMonitor && aiMonitor.acknowledgeAll(),
   setShowAI: (on) => setShowAI(on),

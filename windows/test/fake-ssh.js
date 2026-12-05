@@ -28,8 +28,10 @@ function round() {
     'MemTotal:       100000000 kB',
     'MemAvailable:   40000000 kB',
   ];
+  if (i % 2 === 0) lines.push('uu alice 12.50 40000000 8', 'uu bob 0.20 1000000 2', 'uu root 0.00 300000 120', '@users');
   if (i % 6 === 0) {
-    lines.push('home /home', 'disk 1000000000 920000000 80000000 /home', 'disk 500000000 100000000 400000000 /', 'gpu 35, 976, 12288', '@slow');
+    lines.push('home /home', 'disk 1000000000 920000000 80000000 /home', 'disk 500000000 100000000 400000000 /', 'gpu 35, 976, 12288',
+      'gu alice 900 35 0', '@slow');
   }
   lines.push('@end');
   process.stdout.write(lines.join('\r\n') + '\r\n');

@@ -3,7 +3,7 @@
 // 规则和 Mac 版一样。
 
 const { TOOLS } = require('./aiscan');
-const { diskTotal, diskFraction, memoryFraction, primaryDisk } = require('./system');
+const { diskTotal, diskFraction, memoryFraction, primaryDisk, gpuFraction, topConsumers } = require('./system');
 
 // ---------------------------------------------------------------------------
 // 数字的写法
@@ -157,7 +157,86 @@ function sortedDisks(stats) {
     });
 }
 
-/** localBase：本机磁盘按多少进位（Windows 资源管理器按 1024，Mac 访达按 1000）。 */
+/** 占整台机器的百分之几：小的带一位小数。 */
+function shareText(fraction) {
+  const value = Math.max(0, Number(fraction) || 0) * 100;
+  if (value < 0.1) return '<0.1%';
+  return value < 10 ? `${value.toFixed(1)}%` : `${Math.round(Math.min(value, 999))}%`;
+}
+
+function coresText(count) {
+  if (!(count >= 0.1)) return '<0.1 核';
+  return count < 10 ? `${count.toFixed(1)} 核` : `${Math.round(count)} 核`;
+}
+
+/** 每秒读写多少（按 1000 进位，MB 以上带一位小数）。 */
+function rateText(bytesPerSecond) {
+  let value = Math.max(0, Number(bytesPerSecond) || 0);
+  if (value < 0.5) return '0';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let index = 0;
+  while (value >= 1000 && index < units.length - 1) {
+    value /= 1000;
+    index += 1;
+  }
+  let number = index >= 2 && value < 100 ? value.toFixed(1) : value.toFixed(0);
+  if (number.endsWith('.0')) number = number.slice(0, -2);
+  return `${number} ${units[index]}/s`;
+}
+
+const CAPTION = {
+  cpu: (who) => `占得最多的${who}`,
+  memory: (who) => `占得最多的${who}`,
+  gpu: (who, local) => (local ? '在用 GPU 的程序' : '在用显卡的用户'),
+  // Windows 的计数把网络读写也算在里面。
+  disk: () => (process.platform === 'win32' ? '读写最多的程序（含网络读写）' : '正在读写磁盘的程序（只算你自己的）'),
+};
+
+const EMPTY = {
+  cpu: (who) => `没有${who}明显占用 CPU`,
+  memory: (who) => `没有读到各${who}的内存`,
+  gpu: (who, local) => (local ? '现在没有程序在用 GPU' : '现在没有人在用显卡'),
+  disk: () => '现在没有程序在读写磁盘',
+};
+
+/** 一行右边的两个数：次要的（灰）和主要的。 */
+function columns(entry, resource, stats, local) {
+  switch (resource) {
+    case 'cpu':
+      return { secondary: coresText(entry.cpu), primary: shareText(entry.cpu / Math.max(1, stats.cores || 1)) };
+    case 'memory':
+      return { secondary: stats.memoryTotal > 0 ? shareText(entry.memory / stats.memoryTotal) : '', primary: byteText(entry.memory) };
+    case 'gpu': {
+      if (local) return { secondary: '', primary: shareText(Math.min(1, entry.gpu || 0)) };
+      const parts = [];
+      if (entry.gpu != null) parts.push(percent(entry.gpu / Math.max(1, entry.gpuCards.length)));
+      if (entry.gpuCards.length) parts.push('卡 ' + entry.gpuCards.join(','));
+      return { secondary: parts.join(' · '), primary: entry.gpuMemory > 0 ? byteText(entry.gpuMemory) : '—' };
+    }
+    case 'disk':
+      return { secondary: '读 ' + rateText(entry.diskRead), primary: '写 ' + rateText(entry.diskWrite) };
+    default:
+      return { secondary: '', primary: '' };
+  }
+}
+
+/** 占得最多的几个程序（本机）或用户（服务器）。服务器的磁盘只看容量，不按人算。 */
+function consumerLines(stats, resource, local) {
+  if (!local && resource === 'disk') return [];
+  const who = local ? '程序' : '用户';
+  if (!stats.consumers) return [{ text: local ? '正在统计各程序…' : '正在统计各用户…', quiet: true }];
+  const lines = [{ caption: CAPTION[resource](who, local) }];
+  const top = topConsumers(stats, resource);
+  if (!top.length) lines.push({ text: EMPTY[resource](who, local), quiet: true });
+  for (const entry of top) {
+    const { secondary, primary } = columns(entry, resource, stats, local);
+    lines.push({ entry: entry.name, secondary, primary, tip: entry.processes > 1 ? `${entry.name}：${entry.processes} 个进程` : entry.name });
+  }
+  return lines;
+}
+
+/** localBase：本机磁盘按多少进位（Windows 资源管理器按 1024，Mac 访达按 1000）。
+ *  details 按「看哪一样」分开：{ cpu, gpu, memory, disk }，界面只画点开的那一样。 */
 function machineRow(machine, now, localBase) {
   const stats = machine.stats;
   const local = machine.link.state === 'local';
@@ -166,6 +245,8 @@ function machineRow(machine, now, localBase) {
   const stale = !local && age > 20000; // 服务器的数据超过 20 秒没更新：变灰
   const base = local ? localBase : 1024;
   const disk = primaryDisk(stats);
+  const gpus = stats.gpus || [];
+  const tip = (res) => (local ? '点一下看哪些程序在用' : res === 'disk' ? '点一下看各个盘' : '点一下看哪些用户在用');
 
   let note = null;
   let gauges = null;
@@ -176,58 +257,82 @@ function machineRow(machine, now, localBase) {
     const diskLabel = !local && disk && disk.mount !== '/' && disk.mount.length <= 6 ? disk.mount : '磁盘';
     const memory = memoryFraction(stats);
     const diskValue = disk ? diskFraction(disk) : null;
-    gauges = [
-      { label: 'CPU', text: percent(stats.cpu), fraction: stats.cpu, level: usageLevel(stats.cpu) },
-      { label: '内存', text: percent(memory), fraction: memory, level: usageLevel(memory) },
-      { label: diskLabel, text: percent(diskValue, true), fraction: diskValue, level: usageLevel(diskValue) },
-    ];
+    const gauge = (res, label, fraction, text = percent(fraction)) => ({ res, label, text, fraction, level: usageLevel(fraction), tip: tip(res) });
+    gauges = [gauge('cpu', 'CPU', stats.cpu)];
+    // 本机的 GPU 是一格；服务器的显卡单独一行（下面的 gpu）。
+    if (local && gpus.length) gauges.push(gauge('gpu', 'GPU', gpuFraction(stats)));
+    gauges.push(gauge('memory', '内存', memory), gauge('disk', diskLabel, diskValue, percent(diskValue, true)));
   }
-  const gpu = machine.updated != null && !offline && stats.gpus && stats.gpus.length ? gpuSummary(stats.gpus) : null;
+  const gpu = !local && machine.updated != null && !offline && gpus.length ? gpuSummary(gpus) : null;
 
   let details = null;
   if (machine.updated != null) {
-    details = [];
-    if (stale) details.push({ text: `这是 ${Math.floor(age / 1000)} 秒前的数据`, level: 'orange' });
+    const head = stale ? [{ text: `这是 ${Math.floor(age / 1000)} 秒前的数据`, level: 'orange' }] : [];
     const overview = [];
     if (stats.cores != null) overview.push(`${stats.cores} 核`);
     if (stats.load != null) overview.push('负载 ' + (stats.load >= 100 ? stats.load.toFixed(0) : stats.load.toFixed(2)));
-    if (overview.length) details.push({ text: overview.join(' · ') });
-    if (stats.memoryUsed != null && stats.memoryTotal != null) details.push({ text: `内存 ${byteText(stats.memoryUsed)} / ${byteText(stats.memoryTotal)}` });
-    if (stats.gpus && stats.gpus.length > 1) {
-      stats.gpus.forEach((g, i) => details.push({ text: `GPU ${i}  ${percent(g.utilization)}  显存 ${byteText(g.memoryUsed)} / ${byteText(g.memoryTotal)}` }));
+    const cpu = [...head];
+    if (overview.length) cpu.push({ text: overview.join(' · ') });
+    const memory = [...head];
+    if (stats.memoryUsed != null && stats.memoryTotal != null) memory.push({ text: `内存 ${byteText(stats.memoryUsed)} / ${byteText(stats.memoryTotal)}` });
+    const gpuLines = [...head];
+    if (local) {
+      gpus.forEach((g, i) => {
+        const name = gpus.length > 1 ? `GPU ${i}` : 'GPU';
+        gpuLines.push({ text: g.memoryTotal > 0
+          ? `${name} ${percent(g.utilization)} · 显存 ${byteText(g.memoryUsed)} / ${byteText(g.memoryTotal)}`
+          : `${name} ${percent(g.utilization)} · 占用显存 ${byteText(g.memoryUsed)}` });
+      });
+    } else if (gpus.length > 1) {
+      gpus.forEach((g, i) => gpuLines.push({ text: `GPU ${i}  ${percent(g.utilization)}  显存 ${byteText(g.memoryUsed)} / ${byteText(g.memoryTotal)}` }));
     }
+    const disks = [...head];
     for (const d of sortedDisks(stats).slice(0, 12)) {
       const f = diskFraction(d);
-      details.push({
+      disks.push({
         disk: local ? '磁盘' : d.mount,
         size: `${byteText(d.used, base)} / ${byteText(diskTotal(d), base)}`,
         text: percent(f, true),
         level: f >= 0.9 ? 'red' : f >= 0.75 ? 'orange' : null,
       });
     }
+    details = {
+      cpu: cpu.concat(consumerLines(stats, 'cpu', local)),
+      memory: memory.concat(consumerLines(stats, 'memory', local)),
+      disk: disks.concat(consumerLines(stats, 'disk', local)),
+      gpu: gpus.length ? gpuLines.concat(consumerLines(stats, 'gpu', local)) : null,
+    };
   }
   return {
     id: machine.id,
     name: machine.name,
+    local,
     note,
     gauges,
     stale,
     gpu,
+    gpuTip: '点一下看谁在用显卡',
     details,
     label: `${machine.name} CPU ${percent(stats.cpu)} 内存 ${percent(memoryFraction(stats))}`,
   };
 }
 
-/** 「资源监控」一栏。折叠时把本机的三个数直接写在标题上。 */
+/** 「资源监控」一栏。折叠时把本机的几个数直接写在标题上。 */
 function systemSection(machines, now, { folded = false, localBase = 1024 } = {}) {
   let title = '资源监控';
   const local = machines.find((m) => m.link.state === 'local');
   if (folded && local && local.updated != null) {
     const s = local.stats;
     const disk = primaryDisk(s);
-    title = `资源监控 · CPU ${percent(s.cpu)} · 内存 ${percent(memoryFraction(s))} · 磁盘 ${percent(disk ? diskFraction(disk) : null, true)}`;
+    const parts = ['资源监控', `CPU ${percent(s.cpu)}`];
+    if (s.gpus && s.gpus.length) parts.push(`GPU ${percent(gpuFraction(s))}`);
+    parts.push(`内存 ${percent(memoryFraction(s))}`, `磁盘 ${percent(disk ? diskFraction(disk) : null, true)}`);
+    title = parts.join(' · ');
   }
   return { title, folded, rows: folded ? [] : machines.map((m) => machineRow(m, now, localBase)) };
 }
 
-module.exports = { byteText, percent, usageLevel, elapsed, ago, aiRow, aiCounts, aiSection, machineRow, systemSection, sortedDisks, ALERT };
+module.exports = {
+  byteText, percent, usageLevel, elapsed, ago, aiRow, aiCounts, aiSection,
+  shareText, coresText, rateText, consumerLines, machineRow, systemSection, sortedDisks, ALERT,
+};

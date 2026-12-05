@@ -388,16 +388,39 @@ async function runUITest(ctx) {
     // 资源监控：本机 + 一台假的服务器（test/fake-ssh.js 冒充 ssh）
     check(await waitFor(() => js(`(() => { const m = [...document.querySelectorAll('#monitors .machine')]; return m.length === 2 && m.every((x) => !x.querySelector('.m-note') && x.querySelectorAll('.gauge').length === 3); })()`), 10000),
       '资源监控：本机和服务器各一行，都有 CPU、内存、磁盘');
-    check(await js(`(document.querySelector('[data-machine="fake-host"] .m-gpu')?.textContent || '').includes('GPU 35%')
-      && document.querySelector('[data-machine="fake-host"] .g-label:last-of-type') !== null
-      && [...document.querySelectorAll('[data-machine="fake-host"] .g-label')].map((x) => x.textContent).join() === 'CPU,内存,/home'`),
+    const server = '[data-machine-row="fake-host"]';
+    const details = (row) => js(`document.querySelector('${row} .m-details')?.textContent || ''`);
+    const uses = (row) => js(`[...document.querySelectorAll('${row} .m-use')].map((x) => [...x.children].map((c) => c.textContent).join('|'))`);
+    check(await js(`(document.querySelector('${server} .m-gpu')?.textContent || '').includes('GPU 35%')
+      && [...document.querySelectorAll('${server} .g-label')].map((x) => x.textContent).join() === 'CPU,内存,/home'`),
     '资源监控：服务器显示主目录所在的盘和显卡');
     check(await js(`!document.querySelector('#mine-label').hidden && document.querySelector('#mine-label').textContent.includes('我的待办')`), '资源监控下面接着是「我的待办」');
-    await click('[data-machine="fake-host"]');
-    check(await waitFor(() => js(`(document.querySelector('[data-machine="fake-host"] .m-details')?.textContent || '').includes('64 核 · 负载 3.20')`)),
-      '资源监控：点一下看详情（核数、负载、内存、每块盘）');
-    check(await js(`[...document.querySelectorAll('[data-machine="fake-host"] .m-disk .d-pct')].map((x) => x.textContent + (x.classList.contains('c-red') ? '!' : '')).join() === '92%!,20%'`),
-      '资源监控：详情里占用高的盘标红');
+    await click('[data-machine="fake-host"][data-res="cpu"]');
+    check(await waitFor(async () => (await details(server)).includes('64 核 · 负载 3.20') && (await details(server)).includes('占得最多的用户')
+      && JSON.stringify(await uses(server)) === JSON.stringify(['alice|13 核|20%', 'bob|0.2 核|0.3%'])),
+    '资源监控：点 CPU 看核数、负载和各用户用了多少');
+    check(await js(`document.querySelector('[data-machine="fake-host"][data-res="cpu"]').classList.contains('sel')`), '资源监控：点开的那个数高亮');
+    await click('[data-machine="fake-host"][data-res="memory"]');
+    check(await waitFor(async () => (await details(server)).includes('内存 57.2 GB / 95.4 GB') && (await uses(server))[0] === 'alice|40%|38.1 GB'),
+      '资源监控：点内存换成看各用户占的内存');
+    await click('[data-machine="fake-host"][data-res="disk"]');
+    check(await waitFor(() => js(`[...document.querySelectorAll('${server} .m-disk .d-pct')].map((x) => x.textContent + (x.classList.contains('c-red') ? '!' : '')).join() === '92%!,20%'`))
+      && (await uses(server)).length === 0, '资源监控：点磁盘看每块盘（占用高的标红），不按人算');
+    await click('[data-machine="fake-host"][data-res="gpu"]');
+    check(await waitFor(async () => (await details(server)).includes('在用显卡的用户') && JSON.stringify(await uses(server)) === JSON.stringify(['alice|35% · 卡 0|900 MB'])),
+      '资源监控：点显卡那一行看谁在用显卡');
+    await click('[data-machine="fake-host"][data-res="gpu"]');
+    check(await waitFor(() => js(`!document.querySelector('${server} .m-details')`)), '资源监控：再点一下收起');
+    // 本机：点开才统计各程序（Mac 上开发时用 ps）
+    check(!sysMon.wantsPrograms, '资源监控：本机详情没开时不统计各程序');
+    await click('[data-machine="local"][data-res="name"]');
+    check(await waitFor(async () => sysMon.wantsPrograms && (await details('[data-machine-row="local"]')).includes('占得最多的程序')
+      && (await uses('[data-machine-row="local"]')).length > 0, 8000), '资源监控：点本机的名字看 CPU，列出占得最多的程序');
+    await click('[data-machine="local"][data-res="memory"]');
+    check(await waitFor(async () => (await details('[data-machine-row="local"]')).includes('内存 ') && (await uses('[data-machine-row="local"]')).length > 0),
+      '资源监控：本机点内存看各程序占的内存');
+    await click('[data-machine="local"][data-res="memory"]');
+    check(await waitFor(() => !sysMon.wantsPrograms), '资源监控：收起本机详情后不再统计各程序');
     await click('[data-fold="system"]');
     check(await waitFor(() => ctx.settings.foldSystem === true && js(`!document.querySelector('[data-mon="system"] .machine') && document.querySelector('[data-fold="system"]').textContent.startsWith('资源监控 · CPU')`)),
       '资源监控：折叠后只剩一行标题，写着本机的三个数');

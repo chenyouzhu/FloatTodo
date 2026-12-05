@@ -9,8 +9,10 @@ const pad = (n) => String(n).padStart(2, '0');
 
 let state = null;
 let monitors = { ai: null, system: null };
-/** 资源监控里点开看详情的机器。 */
-const expandedMachines = new Set();
+/** 资源监控里每台机器点开看的是哪一样：机器 id → 'cpu' | 'gpu' | 'memory' | 'disk'。 */
+const expandedMachines = new Map();
+let expandApplied = false;
+let programsShown = false;
 const rowsById = new Map();
 /** 子项：id → { node, parent（上一级的 id）, level（2 或 3）, locked（待办已经勾掉了） }。 */
 const subNodes = new Map();
@@ -476,28 +478,64 @@ function aiHTML(ai) {
   return `<div class="mon" data-mon="ai">${html}</div>`;
 }
 
-function gaugeHTML(g) {
+function gaugeHTML(g, id, selected) {
   const width = g.fraction == null ? '0' : `max(3px, ${Math.min(100, Math.max(0, g.fraction * 100)).toFixed(1)}%)`;
-  return `<span class="gauge"><span class="g-text"><span class="g-label">${esc(g.label)}</span>${esc(g.text)}</span>`
-    + `<span class="g-bar"><span class="g-fill lvl-${g.level}" style="width:${width}"></span></span></span>`;
+  return `<button class="gauge ${selected ? 'sel' : ''}" data-machine="${esc(id)}" data-res="${esc(g.res)}" title="${esc(selected ? '点一下收起' : g.tip)}">`
+    + `<span class="g-text"><span class="g-label">${esc(g.label)}</span>${esc(g.text)}</span>`
+    + `<span class="g-bar"><span class="g-fill lvl-${g.level}" style="width:${width}"></span></span></button>`;
 }
 
-function machineHTML(m, expanded) {
-  let html = `<div class="m-line"><span class="m-name">${esc(m.name)}</span>`;
-  html += m.note ? `<span class="m-note">${esc(m.note)}</span>` : `<span class="gauges ${m.stale ? 'stale' : ''}">${m.gauges.map(gaugeHTML).join('')}</span>`;
-  html += '</div>';
-  if (m.gpu) html += `<div class="m-gpu ${m.stale ? 'stale' : ''}">${esc(m.gpu)}</div>`;
-  if (expanded && m.details) {
-    html += '<div class="m-details">' + m.details.map((d) => (d.disk != null
-      ? `<div class="m-disk"><span class="d-name">${esc(d.disk)}</span><span class="d-size">${esc(d.size)}</span><span class="d-pct ${d.level ? 'c-' + d.level : ''}">${esc(d.text)}</span></div>`
-      : `<div class="${d.level ? 'c-' + d.level : ''}">${esc(d.text)}</div>`)).join('') + '</div>';
+function detailHTML(d) {
+  if (d.disk != null) {
+    return `<div class="m-disk"><span class="d-name">${esc(d.disk)}</span><span class="d-size">${esc(d.size)}</span><span class="d-pct ${d.level ? 'c-' + d.level : ''}">${esc(d.text)}</span></div>`;
   }
-  return `<button class="machine" data-machine="${esc(m.id)}" title="${expanded ? '点一下收起详情' : '点一下看详情'}" aria-label="${esc(m.label)}">${html}</button>`;
+  if (d.caption != null) return `<div class="m-caption">${esc(d.caption)}</div>`;
+  if (d.entry != null) {
+    return `<div class="m-use" title="${esc(d.tip || d.entry)}"><span class="u-name">${esc(d.entry)}</span>`
+      + (d.secondary ? `<span class="u-sub">${esc(d.secondary)}</span>` : '') + `<span class="u-main">${esc(d.primary)}</span></div>`;
+  }
+  return `<div class="${d.level ? 'c-' + d.level : ''}${d.quiet ? ' quiet' : ''}">${esc(d.text)}</div>`;
 }
 
-function systemHTML(sys, expandAll) {
+function machineHTML(m, selected) {
+  const open = !!selected;
+  let html = `<div class="m-line"><button class="m-name" data-machine="${esc(m.id)}" data-res="name" ${m.note ? 'disabled' : ''}`
+    + ` title="${open ? '点一下收起详情' : '点一下看详情'}">${esc(m.name)}</button>`;
+  html += m.note ? `<span class="m-note">${esc(m.note)}</span>`
+    : `<span class="gauges ${m.stale ? 'stale' : ''}">${m.gauges.map((g) => gaugeHTML(g, m.id, selected === g.res)).join('')}</span>`;
+  html += '</div>';
+  if (m.gpu) {
+    html += `<button class="m-gpu ${m.stale ? 'stale' : ''} ${selected === 'gpu' ? 'sel' : ''}" data-machine="${esc(m.id)}" data-res="gpu"`
+      + ` title="${selected === 'gpu' ? '点一下收起' : esc(m.gpuTip)}">${esc(m.gpu)}</button>`;
+  }
+  const lines = open && m.details ? m.details[selected] : null;
+  if (lines) html += '<div class="m-details">' + lines.map(detailHTML).join('') + '</div>';
+  return `<div class="machine ${open ? 'open' : ''}" data-machine-row="${esc(m.id)}" aria-label="${esc(m.label)}">${html}</div>`;
+}
+
+/** 截图用：一打开就按主程序给的展开（只用一次）。 */
+function applyExpand(sys, expand) {
+  if (expandApplied || !expand || !sys || !sys.rows.length) return;
+  expandApplied = true;
+  for (const [id, res] of Object.entries(expand)) if (sys.rows.some((r) => r.id === id)) expandedMachines.set(id, res);
+}
+
+/** 本机的详情开着时，让主程序统计各程序。 */
+function syncPrograms(sys) {
+  const on = !!(sys && !sys.folded && expandedMachines.has('local') && sys.rows.some((r) => r.local));
+  if (on === programsShown) return;
+  programsShown = on;
+  api.act('sysPrograms', on);
+}
+
+function systemHTML(sys) {
   let html = foldHeader('system', sys.title, sys.folded);
-  for (const m of sys.rows) html += machineHTML(m, expandAll || expandedMachines.has(m.id));
+  for (const m of sys.rows) {
+    let selected = expandedMachines.get(m.id) || null;
+    // 那一样已经没有了（比如显卡读不到了）：收起。
+    if (selected && (!m.details || !m.details[selected])) selected = null;
+    html += machineHTML(m, selected);
+  }
   return `<div class="mon" data-mon="system">${html}</div>`;
 }
 
@@ -519,7 +557,9 @@ function renderMonitors() {
     badge.innerHTML = '';
     badge.title = '';
   }
-  $('#monitors').innerHTML = (m.ai ? aiHTML(m.ai) : '') + (m.system ? systemHTML(m.system, m.expandAll) : '');
+  applyExpand(m.system, m.expand);
+  syncPrograms(m.system);
+  $('#monitors').innerHTML = (m.ai ? aiHTML(m.ai) : '') + (m.system ? systemHTML(m.system) : '');
   const label = $('#mine-label');
   const wasShown = !label.hidden;
   label.hidden = !hasMonitors();
@@ -911,10 +951,14 @@ function wire() {
     if (event.target.closest('[data-ai-ack]')) { api.act('aiAckAll'); return; }
     const ai = event.target.closest('[data-ai]');
     if (ai) { api.act('aiOpen', ai.dataset.ai); return; }
-    const machine = event.target.closest('[data-machine]');
-    if (machine) {
-      const id = machine.dataset.machine;
-      if (expandedMachines.has(id)) expandedMachines.delete(id); else expandedMachines.add(id);
+    const target = event.target.closest('[data-res]');
+    if (target && target.dataset.machine) {
+      // 点名字：开着就收起，收着就看 CPU；点某个数：换成看那一样，再点一下收起。
+      const id = target.dataset.machine;
+      const res = target.dataset.res;
+      const current = expandedMachines.get(id) || null;
+      const next = res === 'name' ? (current ? null : 'cpu') : (current === res ? null : res);
+      if (next) expandedMachines.set(id, next); else expandedMachines.delete(id);
       renderMonitors();
     }
   });

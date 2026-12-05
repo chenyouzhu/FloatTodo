@@ -334,21 +334,31 @@
 .machine { display: block; width: calc(100% - 8px); margin: 0 4px; padding: 4px 8px; border-radius: 6px; text-align: left; }
 .machine:hover { background: var(--hover); }
 .m-line { display: flex; align-items: center; gap: 6px; }
-.m-name { width: 62px; flex: none; font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m-name { width: 56px; flex: none; font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
 .m-note { flex: 1; min-width: 0; font-size: 11px; color: var(--text-2); line-height: 1.35; }
 .gauges { flex: 1; min-width: 0; display: flex; gap: 8px; }
+.gauges:has(.gauge:nth-child(4)) { gap: 5px; }
 .gauges.stale, .m-gpu.stale { opacity: 0.45; }
-.gauge { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.g-text { font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; }
+.gauge { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; text-align: left; }
+.g-text { font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: clip; }
+.gauges:has(.gauge:nth-child(4)) .g-text { font-size: 10px; }
+.gauges:has(.gauge:nth-child(4)) .g-label { margin-right: 2px; }
+.gauge.sel .g-label, .m-gpu.sel { color: var(--accent); }
 .g-label { color: var(--text-2); margin-right: 3px; }
 .g-bar { display: block; height: 3px; border-radius: 2px; background: var(--line); overflow: hidden; }
 .g-fill { display: block; height: 100%; border-radius: 2px; background: var(--text-3); }
 .lvl-green { background: var(--green); }
 .lvl-orange { background: var(--orange); }
 .lvl-red { background: var(--red); }
-.m-gpu { padding: 1px 0 0 68px; font-size: 11px; font-weight: 500; color: var(--text-2); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.m-details { padding: 2px 0 2px 68px; font-size: 11px; color: var(--text-2); font-variant-numeric: tabular-nums; line-height: 1.55; }
+.m-gpu { display: block; width: 100%; text-align: left; padding: 1px 0 0 62px; font-size: 11px; font-weight: 500; color: var(--text-2); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.m-details { padding: 2px 0 2px 62px; font-size: 11px; color: var(--text-2); font-variant-numeric: tabular-nums; line-height: 1.55; }
 .m-disk { display: flex; gap: 6px; }
 .m-disk .d-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .m-disk .d-size { flex: none; }
 .m-disk .d-pct { flex: none; width: 32px; text-align: right; }
+.m-details .quiet { color: var(--text-3); }
+.m-caption { margin-top: 2px; font-size: 10px; font-weight: 600; color: var(--text-3); }
+.m-use { display: flex; gap: 6px; }
+.m-use .u-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); opacity: 0.85; }
+.m-use .u-sub { flex: none; white-space: nowrap; }
+.m-use .u-main { flex: none; min-width: 36px; text-align: right; white-space: nowrap; color: var(--text); opacity: 0.85; }

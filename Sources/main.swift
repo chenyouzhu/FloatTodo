@@ -210,8 +210,9 @@ if arguments.contains("--ai-demo") {
     ai.onSoundChange = { UserDefaults.standard.set($0, forKey: aiSoundKey) }
 }
 
-// 资源监控：本机 CPU / 内存 / 磁盘 + 服务器。截图和界面自测默认不开；调试时：
-//   --sys-demo 显示示例；--sys-local 只看本机；--sys-live 连真实的服务器。
+// 资源监控：本机 CPU / GPU / 内存 / 磁盘 + 服务器。截图和界面自测默认不开；调试时：
+//   --sys-demo 显示示例；--sys-local 只看本机；--sys-live 连真实的服务器；
+//   --sys-expand [cpu|gpu|memory|disk] 一打开就展开详情（示例数据不写哪一样时，各台展开不同的）。
 let showSystemKey = "showSystemMonitor"
 let system: SystemMonitor
 if arguments.contains("--sys-demo") {
@@ -226,7 +227,10 @@ if arguments.contains("--sys-demo") {
     system.onEnabledChange = { UserDefaults.standard.set($0, forKey: showSystemKey) }
 }
 
-system.debugExpandAll = arguments.contains("--sys-expand")
+if let index = arguments.firstIndex(of: "--sys-expand") {
+    let next = index + 1 < arguments.count ? arguments[index + 1] : ""
+    system.debugExpand(MonitorResource(rawValue: next))
+}
 
 // 「AI 安排」：Key 存在钥匙串里。调试、自测时用另一个名字，不碰正在用的 Key；
 // 还可以 --ai-key <key> 直接给一个（不存），--ai-endpoint <地址> 把接口换成本机的模拟服务。

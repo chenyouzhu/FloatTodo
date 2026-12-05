@@ -1,18 +1,58 @@
 'use strict';
-// 资源监控：本机的 CPU / 内存 / 磁盘，加上服务器列表里每台机器的使用情况。和 Mac 版同样的规则：
+// 资源监控：本机的 CPU / GPU / 内存 / 磁盘，加上服务器列表里每台机器的使用情况。和 Mac 版同样的规则：
 // 服务器用系统自带的 ssh 和你 .ssh\config 里已有的配置，只跑一段只读的小脚本（读 /proc、df、nvidia-smi）。
+// 点开某一样时还能看是哪些程序（本机）、哪些用户（服务器）在用。
 
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
 const { EventEmitter } = require('events');
 
 // ---------------------------------------------------------------------------
 // 数据
 
 function emptyStats() {
-  return { cpu: null, memoryUsed: null, memoryTotal: null, disks: [], homeMount: null, load: null, cores: null, gpus: [] };
+  // consumers：本机是各程序，服务器是各用户；null = 还没统计出来（本机只在点开详情时才统计）。
+  return { cpu: null, memoryUsed: null, memoryTotal: null, disks: [], homeMount: null, load: null, cores: null, gpus: [], consumers: null };
+}
+
+/** 点开一个数看的是哪一样。 */
+const RESOURCES = ['cpu', 'gpu', 'memory', 'disk'];
+
+/** 本机上的一个程序，或者服务器上的一个用户，各占了多少。
+ *  cpu：用了几个核（1 = 一个核满载）；gpu：本机是 GPU 忙于它的时间占比，服务器是它在各张卡上的占用率之和，null = 读不到；
+ *  gpuMemory / gpuCards：服务器上占的显存、在用哪几张卡；diskRead / diskWrite：本机每秒读写多少字节。 */
+function usageEntry(name, fields = {}) {
+  return { name, cpu: 0, memory: 0, gpu: null, gpuMemory: 0, gpuCards: [], diskRead: 0, diskWrite: 0, processes: 0, ...fields };
+}
+
+/** 按某一样从多到少排时用的数。 */
+function amount(entry, resource) {
+  switch (resource) {
+    case 'cpu': return entry.cpu || 0;
+    case 'memory': return entry.memory || 0;
+    case 'gpu': return entry.gpuMemory > 0 ? entry.gpuMemory : (entry.gpu || 0);
+    case 'disk': return (entry.diskRead || 0) + (entry.diskWrite || 0);
+    default: return 0;
+  }
+}
+
+// 太小的不列：半个百分点的一个核、1 MB 内存……
+const FLOOR = { cpu: 0.005, memory: 1048576, gpu: 0.0005, disk: 1 };
+const byName = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+
+/** 这一样占得最多的几个程序 / 用户。 */
+function topConsumers(stats, resource, limit = 5) {
+  return (stats.consumers || [])
+    .filter((e) => amount(e, resource) >= FLOOR[resource])
+    .sort((a, b) => amount(b, resource) - amount(a, resource) || byName(a, b))
+    .slice(0, limit);
+}
+
+/** 本机 GPU 那一格显示的数：最忙的那块 GPU。 */
+function gpuFraction(stats) {
+  return stats.gpus && stats.gpus.length ? Math.max(...stats.gpus.map((g) => g.utilization)) : null;
 }
 
 const diskTotal = (d) => d.used + d.available;
@@ -30,14 +70,16 @@ function primaryDisk(stats) {
   return disks.find((d) => d.mount === stats.homeMount) || disks.find((d) => d.mount === '/') || disks[0] || null;
 }
 
+const copyEntries = (list) => (list ? list.map((e) => ({ ...e, gpuCards: [...(e.gpuCards || [])] })) : null);
+
 function copyStats(stats) {
-  return { ...stats, disks: stats.disks.map((d) => ({ ...d })), gpus: stats.gpus.map((g) => ({ ...g })) };
+  return { ...stats, disks: stats.disks.map((d) => ({ ...d })), gpus: stats.gpus.map((g) => ({ ...g })), consumers: copyEntries(stats.consumers) };
 }
 
 // ---------------------------------------------------------------------------
 // 本机
 
-/** 读这台电脑自己的 CPU、内存、磁盘。都是系统公开的计数，不需要任何权限。 */
+/** 读这台电脑自己的 CPU、内存、磁盘。都是系统公开的计数，不需要任何权限。（GPU 和各程序见下面的 WinCounters / PSPrograms。） */
 class LocalSampler {
   constructor() {
     this.previous = null;
@@ -121,12 +163,290 @@ class LocalSampler {
   }
 }
 
-// ---------------------------------------------------------------------------
-// 服务器
-
 const DIGITS = /^\d+$/;
 const NUMBER = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 const toNumber = (text) => (NUMBER.test(String(text).trim()) ? Number(String(text).trim()) : null);
+
+/** 可执行文件 → 显示的名字：Mac 上在某个 .app 里面的算作那个应用；Windows 的进程名去掉「#2」这种编号；其余用文件名。 */
+function programName(file) {
+  const text = String(file || '').trim();
+  const app = /^(.*?\.app)(\/|$)/.exec(text);
+  if (app) return app[1].split('/').pop().replace(/\.app$/, '') || text;
+  const last = text.split(/[\\/]/).pop() || text;
+  return last.replace(/#\d+$/, '').replace(/\.exe$/i, '');
+}
+
+/** ps 的输出（Mac / Linux 上开发时用）：「进程号 CPU%（一个核 = 100）常驻内存KB 可执行文件路径」，路径里可以有空格。 */
+function parsePS(text) {
+  const rows = [];
+  for (const line of String(text).split('\n')) {
+    const m = /^\s*(\d+)\s+([\d.]+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
+    if (m) rows.push({ pid: Number(m[1]), cpu: Number(m[2]), rss: Number(m[3]), file: m[4] });
+  }
+  return rows;
+}
+
+/** 同一个程序的多个进程算在一起。 */
+function programsFromPS(text) {
+  const map = new Map();
+  for (const row of parsePS(text)) {
+    if (row.file === '/bin/ps' || row.file === 'ps') continue; // 统计时临时开的 ps 不算
+    const name = programName(row.file);
+    const e = map.get(name) || usageEntry(name);
+    e.cpu += Math.max(0, row.cpu) / 100;
+    e.memory += row.rss * 1024;
+    e.processes += 1;
+    map.set(name, e);
+  }
+  return [...map.values()].sort(byName);
+}
+
+/** Mac / Linux 上开发时：点开本机详情后，每次采样顺便跑一下 ps（不等它，下一次用结果）。 */
+class PSPrograms {
+  constructor() { this.latest = null; this.busy = false; }
+
+  poll() {
+    if (this.busy) return;
+    this.busy = true;
+    const options = { timeout: 5000, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } };
+    execFile(fs.existsSync('/bin/ps') ? '/bin/ps' : 'ps', ['-axo', 'pid=,pcpu=,rss=,comm='], options, (error, stdout) => {
+      this.busy = false;
+      if (!error) this.latest = programsFromPS(stdout);
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Windows 本机的 GPU 和各程序：用系统自带的 PowerShell 读性能计数（WMI 里的类名不随系统语言变，中文系统也能读）。
+// 小助手一直开着（显示 GPU 那一格要用），每 3 秒回一轮；点开本机详情时换成连各程序一起读的那一种。
+
+/** 小助手的输出（用 Tab 分隔）：
+ *   g <引擎名> <占用%>                         每个进程在每个 GPU 引擎上的占用（引擎名里带进程号、哪块显卡）
+ *   m <显卡名> <独占显存字节> <共享显存字节>
+ *   @programs                                  下面是各进程（只在要看各程序时）
+ *   p <进程号> <进程名> <CPU%（一个核 = 100）> <私有内存字节> <每秒读字节> <每秒写字节>
+ *   @end */
+const ENGINE = /^pid_(\d+)_luid_(0x[0-9a-f]+_0x[0-9a-f]+)_phys_(\d+)_eng_(\d+)_engtype_/i;
+const ADAPTER = /luid_(0x[0-9a-f]+_0x[0-9a-f]+)_phys_(\d+)/i;
+
+class CounterParser {
+  constructor() { this.reset(); }
+
+  reset() {
+    this.engines = [];
+    this.memory = [];
+    this.procs = [];
+    this.programs = false;
+  }
+
+  /** 一轮读完返回 { gpus, programs }（programs 为 null 表示这一轮没读各程序）。 */
+  feed(rawLine) {
+    const parts = String(rawLine).replace(/\r$/, '').split('\t');
+    switch (parts[0]) {
+      case 'g': {
+        const value = toNumber(parts[2]);
+        if (parts[1] && value != null) this.engines.push({ name: parts[1], value });
+        break;
+      }
+      case 'm': {
+        const dedicated = toNumber(parts[2]);
+        const shared = toNumber(parts[3]);
+        if (parts[1] && (dedicated != null || shared != null)) this.memory.push({ name: parts[1], dedicated: dedicated || 0, shared: shared || 0 });
+        break;
+      }
+      case '@programs':
+        this.programs = true;
+        break;
+      case 'p': {
+        if (parts.length < 7 || !DIGITS.test(parts[1])) break;
+        const [cpu, memory, read, write] = parts.slice(3, 7).map(toNumber);
+        this.procs.push({ pid: Number(parts[1]), name: parts[2], cpu: cpu || 0, memory: memory || 0, read: read || 0, write: write || 0 });
+        break;
+      }
+      case '@end': {
+        const result = summarizeCounters(this);
+        this.reset();
+        return result;
+      }
+      default:
+        break;
+    }
+    return null;
+  }
+}
+
+/** 每个引擎的占用 = 各进程加起来；每块显卡的占用 = 最忙的那个引擎（和任务管理器一样）。各程序的 GPU = 它最忙的那个引擎。 */
+function summarizeCounters({ engines, memory, procs, programs }) {
+  const adapters = new Map(); // 显卡 → { engines: Map(引擎 → 占用), memoryUsed }
+  const adapter = (key) => {
+    if (!adapters.has(key)) adapters.set(key, { engines: new Map(), memoryUsed: 0 });
+    return adapters.get(key);
+  };
+  const perPid = new Map(); // 进程号 → Map(引擎 → 占用)
+  for (const e of engines) {
+    const m = ENGINE.exec(e.name);
+    if (!m) continue;
+    const key = `${m[2]}_${m[3]}`.toLowerCase();
+    const engine = `${key}_${m[4]}`;
+    const a = adapter(key);
+    a.engines.set(engine, (a.engines.get(engine) || 0) + Math.max(0, e.value));
+    if (!perPid.has(m[1])) perPid.set(m[1], new Map());
+    const p = perPid.get(m[1]);
+    p.set(engine, (p.get(engine) || 0) + Math.max(0, e.value));
+  }
+  for (const m of memory) {
+    const match = ADAPTER.exec(m.name);
+    if (!match) continue;
+    adapter(`${match[1]}_${match[2]}`.toLowerCase()).memoryUsed = m.dedicated > 0 ? m.dedicated : m.shared;
+  }
+  const gpus = [...adapters.keys()].sort().map((key) => {
+    const a = adapters.get(key);
+    const busiest = Math.max(0, ...a.engines.values());
+    return { utilization: Math.min(1, busiest / 100), memoryUsed: a.memoryUsed, memoryTotal: 0 };
+  });
+  let list = null;
+  if (programs) {
+    const map = new Map();
+    for (const p of procs) {
+      if (p.pid === 0) continue; // 「空闲」和「合计」
+      const name = programName(p.name);
+      const e = map.get(name) || usageEntry(name, { gpu: 0 });
+      e.cpu += Math.max(0, p.cpu) / 100;
+      e.memory += Math.max(0, p.memory);
+      e.diskRead += Math.max(0, p.read);
+      e.diskWrite += Math.max(0, p.write);
+      const engineUse = perPid.get(String(p.pid));
+      if (engineUse) e.gpu = Math.min(1, e.gpu + Math.max(0, ...engineUse.values()) / 100);
+      e.processes += 1;
+      map.set(name, e);
+    }
+    list = [...map.values()].sort(byName);
+  }
+  return { gpus, programs: list };
+}
+
+function powershellPath() {
+  const builtIn = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  return fs.existsSync(builtIn) ? builtIn : 'powershell.exe';
+}
+
+/** 小助手本身。浮窗退出后它自己也退出；只读，不改任何东西。programs：要不要连各程序一起读。 */
+function countersScript(parentPid, programs) {
+  return `$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$parent = ${Number(parentPid) || 0}
+$programs = ${programs ? '$true' : '$false'}
+$first = $true
+while ($true) {
+  if (-not (Get-Process -Id $parent)) { exit 0 }
+  $out = New-Object System.Text.StringBuilder
+  foreach ($e in @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine)) {
+    [void]$out.AppendLine("g\`t" + $e.Name + "\`t" + $e.UtilizationPercentage)
+  }
+  foreach ($m in @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory)) {
+    [void]$out.AppendLine("m\`t" + $m.Name + "\`t" + $m.DedicatedUsage + "\`t" + $m.SharedUsage)
+  }
+  if ($programs) {
+    $list = @(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process)
+    # 第一次读到的「每秒」都是 0：只当起点，不报。
+    if (-not $first) {
+      [void]$out.AppendLine('@programs')
+      foreach ($p in $list) {
+        if ($p.IDProcess -eq 0) { continue }
+        [void]$out.AppendLine("p\`t" + $p.IDProcess + "\`t" + $p.Name + "\`t" + $p.PercentProcessorTime + "\`t" + $p.WorkingSetPrivate + "\`t" + $p.IOReadBytesPersec + "\`t" + $p.IOWriteBytesPersec)
+      }
+    }
+  }
+  $first = $false
+  [void]$out.AppendLine('@end')
+  [Console]::Out.Write($out.ToString())
+  [Console]::Out.Flush()
+  Start-Sleep -Seconds 3
+}
+`;
+}
+
+/** Windows 上的小助手：一直开着；要看各程序时重开成连各程序一起读的那种。读不到（比如没有显卡计数）就什么也不显示。 */
+class WinCounters {
+  constructor({ spawnHelper = null } = {}) {
+    this.spawnHelper = spawnHelper;
+    this.child = null;
+    this.programs = false;
+    this.latest = null;
+    this.failures = 0;
+    this.retryTimer = null;
+    this.stopped = true;
+  }
+
+  start(programs) {
+    programs = !!programs;
+    if (!this.stopped && this.child && this.programs === programs) return;
+    this.stopped = false;
+    this.programs = programs;
+    if (this.latest) this.latest = { gpus: this.latest.gpus, programs: null };
+    this.kill();
+    this.launch();
+  }
+
+  stop() {
+    this.stopped = true;
+    clearTimeout(this.retryTimer);
+    this.kill();
+    this.latest = null;
+  }
+
+  kill() {
+    const child = this.child;
+    this.child = null;
+    if (child) { try { child.kill(); } catch { /* 已经没了 */ } }
+  }
+
+  launch() {
+    clearTimeout(this.retryTimer);
+    if (this.stopped || this.failures >= 5) return;
+    const script = countersScript(process.pid, this.programs);
+    let child;
+    try {
+      child = this.spawnHelper ? this.spawnHelper(script)
+        : spawn(powershellPath(), ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+          { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch {
+      this.failures = 5;
+      return;
+    }
+    this.child = child;
+    const parser = new CounterParser();
+    let buffer = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      if (child !== this.child) return;
+      buffer += chunk;
+      if (buffer.length > 4000000) buffer = '';
+      let newline;
+      while ((newline = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        const result = parser.feed(line);
+        if (result) {
+          this.failures = 0;
+          // 还没轮到报各程序的那一轮：先留着上一轮的。
+          this.latest = { gpus: result.gpus, programs: result.programs || (this.programs && this.latest ? this.latest.programs : null) };
+        }
+      }
+    });
+    child.on('error', () => { if (child === this.child) { this.child = null; this.failures = 5; } });
+    child.on('exit', () => {
+      if (child !== this.child) return;
+      this.child = null;
+      this.failures += 1;
+      // 意外退出：过一会儿再开（连着失败几次就算了）。
+      if (!this.stopped) this.retryTimer = setTimeout(() => this.launch(), 30000);
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 服务器
 
 /** 把服务器那头回传的文字一行行喂进来，收齐一轮就给出一份数据。 */
 class RemoteStatsParser {
@@ -135,6 +455,25 @@ class RemoteStatsParser {
     this.stats = emptyStats();
     this.disks = [];
     this.gpus = [];
+    this.users = [];
+    this.gpuUsers = [];
+    this.lastUsers = null;
+    this.lastGPUUsers = null;
+  }
+
+  /** 各用户的 CPU / 内存（10 秒一报）和显卡（30 秒一报）合到一起。CPU / 内存报过一次才算统计出来了。 */
+  mergedUsers() {
+    if (!this.lastUsers) return null;
+    const merged = new Map();
+    for (const u of this.lastUsers) merged.set(u.name, { ...u, gpuCards: [...u.gpuCards] });
+    for (const g of this.lastGPUUsers || []) {
+      const e = merged.get(g.name) || usageEntry(g.name);
+      e.gpu = g.gpu;
+      e.gpuMemory = g.gpuMemory;
+      e.gpuCards = [...g.gpuCards];
+      merged.set(g.name, e);
+    }
+    return [...merged.values()].sort(byName);
   }
 
   feed(rawLine) {
@@ -147,6 +486,8 @@ class RemoteStatsParser {
       case '@tick':
         this.disks = [];
         this.gpus = [];
+        this.users = [];
+        this.gpuUsers = [];
         break;
       case 'cpu': {
         // /proc/stat 第一行：user nice system idle iowait irq softirq steal …
@@ -200,11 +541,38 @@ class RemoteStatsParser {
         });
         break;
       }
+      case 'uu': {
+        // uu <用户> <用了几个核> <常驻内存 KB> <进程数>
+        const cores = parts.length >= 5 ? toNumber(parts[2]) : null;
+        if (cores == null || !DIGITS.test(parts[3])) break;
+        this.users.push(usageEntry(userName(parts[1]), {
+          cpu: Math.max(0, cores), memory: Number(parts[3]) * 1024, processes: DIGITS.test(parts[4]) ? Number(parts[4]) : 0,
+        }));
+        break;
+      }
+      case '@users':
+        this.lastUsers = this.users;
+        this.users = [];
+        break;
+      case 'gu': {
+        // gu <用户> <显存 MiB> <各卡占用%之和，读不到是 -> <卡号,卡号，没有是 ->
+        const mib = parts.length >= 5 ? toNumber(parts[2]) : null;
+        if (mib == null) break;
+        const sm = toNumber(parts[3]);
+        const cards = parts[4] === '-' ? [] : parts[4].split(',').filter((c) => DIGITS.test(c)).map(Number);
+        this.gpuUsers.push(usageEntry(userName(parts[1]), {
+          gpu: sm == null ? null : Math.max(0, sm) / 100, gpuMemory: Math.max(0, mib) * 1048576, gpuCards: cards,
+        }));
+        break;
+      }
       case '@slow':
         stats.disks = this.disks;
         stats.gpus = this.gpus;
+        this.lastGPUUsers = this.gpuUsers;
+        this.gpuUsers = [];
         break;
       case '@end':
+        stats.consumers = this.mergedUsers();
         return copyStats(stats);
       default:
         break;
@@ -213,10 +581,61 @@ class RemoteStatsParser {
   }
 }
 
-/** 在服务器上循环执行：每 5 秒报一次 CPU / 内存，每 30 秒报一次磁盘和显卡。
+/** 进程的主人在系统里找不到（比如容器里跑的程序）时，服务器那头写的是「?」。 */
+const userName = (raw) => (raw === '?' ? '未知用户' : raw);
+
+/** 在服务器上循环执行：每 5 秒报一次 CPU / 内存，每 10 秒报一次各用户占的 CPU / 内存
+ *  （读 /proc 里每个进程的计数，隔 1 秒读两次相减），每 30 秒报一次磁盘、显卡和各用户占的显卡。
  *  最多跑一小时就自己退出（浮窗会自动重连），这样即使连接异常断开也不会留下常驻进程。 */
 const REMOTE_SCRIPT = `export LC_ALL=C
 n=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo)
+hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+pg=$(getconf PAGESIZE 2>/dev/null || echo 4096)
+owners() { ps -eo pid=,user:32= 2>/dev/null | sed 's/^/u /'; }
+users() {
+  {
+    owners
+    echo "t $(cut -d ' ' -f 1 /proc/uptime)"
+    cat /proc/[0-9]*/stat 2>/dev/null | sed 's/^/a /'
+    sleep 1
+    echo "t $(cut -d ' ' -f 1 /proc/uptime)"
+    cat /proc/[0-9]*/stat 2>/dev/null | sed 's/^/b /'
+  } | awk -v hz="$hz" -v pg="$pg" '
+    $1 == "u" { owner[$2] = $3; next }
+    $1 == "t" { if (t0 == "") t0 = $2; else t1 = $2; next }
+    {
+      pid = $2; s = $0; sub(/^.*\\) /, "", s); split(s, f, " ")
+      t = f[12] + f[13]
+      if ($1 == "a") { first[pid] = t; next }
+      if (!(pid in owner)) next
+      u = owner[pid]
+      if ((pid in first) && t > first[pid]) ticks[u] += t - first[pid]
+      rss[u] += f[22] * pg
+      procs[u]++
+    }
+    END {
+      w = t1 - t0
+      if (w <= 0) w = 1
+      for (u in procs) printf "uu %s %.2f %.0f %d\\n", u, ticks[u] / hz / w, rss[u] / 1024, procs[u]
+    }'
+  echo "@users"
+}
+gpuusers() {
+  {
+    owners
+    nvidia-smi --query-gpu=index,uuid --format=csv,noheader 2>/dev/null | sed 's/^/i /'
+    nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits 2>/dev/null | sed 's/^/c /'
+    nvidia-smi pmon -c 1 -s u 2>/dev/null | sed 's/^/p /'
+  } | awk '
+    function who(pid) { return (pid in owner) ? owner[pid] : "?" }
+    function addcard(u, c) { if (c == "" || ((u, c) in on)) return; on[u, c] = 1; cards[u] = (cards[u] == "") ? c : cards[u] "," c }
+    { gsub(/,/, " ") }
+    $1 == "u" { owner[$2] = $3; next }
+    $1 == "i" { card[$3] = $2; next }
+    $1 == "c" && $3 ~ /^[0-9]+$/ { u = who($3); mem[u] += ($4 ~ /^[0-9]+$/) ? $4 : 0; addcard(u, card[$2]); next }
+    $1 == "p" && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ { u = who($3); mem[u] += 0; addcard(u, $2); if ($5 ~ /^[0-9]+$/) { sm[u] += $5; busy[u] = 1 } }
+    END { for (u in mem) printf "gu %s %d %s %s\\n", u, mem[u], (u in busy) ? sm[u] : "-", (cards[u] == "") ? "-" : cards[u] }'
+}
 head -n 1 /proc/stat
 sleep 1
 i=0
@@ -226,17 +645,23 @@ while [ $i -lt 720 ]; do
   echo "ncpu $n"
   echo "load $(cat /proc/loadavg)"
   grep -E '^(MemTotal|MemAvailable):' /proc/meminfo
+  pause=5
+  if [ $((i % 2)) -eq 0 ]; then
+    users
+    pause=4
+  fi
   if [ $((i % 6)) -eq 0 ]; then
     echo "home $(df -kP "$HOME" 2>/dev/null | awk 'NR==2 {print $6}')"
     df -kP -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk 'NR>1 && $2 > 0 {print "disk", $2, $3, $4, $6}'
     if command -v nvidia-smi >/dev/null 2>&1; then
       nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | sed 's/^/gpu /'
+      gpuusers
     fi
     echo "@slow"
   fi
   echo "@end"
   i=$((i+1))
-  sleep 5
+  sleep $pause
 done
 `;
 
@@ -491,7 +916,7 @@ const LOCAL_ID = 'local';
 
 /** 本机的 CPU / 内存 / 磁盘，加上服务器列表里每台机器的使用情况。有变化时发 'change'。 */
 class SystemMonitor extends EventEmitter {
-  constructor({ servers = [], enabled = true, demo = null, command = null, interval = 3000 } = {}) {
+  constructor({ servers = [], enabled = true, demo = null, command = null, interval = 3000, counters = null } = {}) {
     super();
     this.servers = servers;
     this.command = command;
@@ -501,7 +926,23 @@ class SystemMonitor extends EventEmitter {
     this.enabled = this.isDemo ? true : !!enabled;
     this.timer = null;
     this.links = [];
+    this.wantsPrograms = false;
+    // Windows：读 GPU 和各程序的小助手；别的系统上开发时用 ps 看各程序（没有 GPU）。测试时可以换成假的。
+    this.counters = counters || (process.platform === 'win32' ? new WinCounters() : null);
+    this.ps = this.counters ? null : new PSPrograms();
     if (this.enabled && !this.isDemo) this.start();
+  }
+
+  /** 本机的详情点开时才统计各程序，收起就停。 */
+  setShowsPrograms(on) {
+    on = !!on;
+    if (this.isDemo || on === this.wantsPrograms) return;
+    this.wantsPrograms = on;
+    if (this.counters && this.timer) this.counters.start(on);
+    if (this.ps) {
+      this.ps.latest = null;
+      if (on && this.timer) this.ps.poll();
+    }
   }
 
   get visible() { return this.enabled; }
@@ -519,10 +960,17 @@ class SystemMonitor extends EventEmitter {
     this.machines = [{ id: LOCAL_ID, name: '本机', link: { state: 'local', reason: null }, stats: emptyStats(), updated: null }]
       .concat(this.servers.map((s) => ({ id: s.host, name: s.name, link: { state: 'connecting', reason: null }, stats: emptyStats(), updated: null })));
     const sampler = new LocalSampler();
+    if (this.counters) this.counters.start(this.wantsPrograms);
     let ticks = 0;
     const sample = () => {
       const now = Date.now();
       const stats = sampler.sample(now);
+      const counted = this.counters && this.counters.latest;
+      if (counted) stats.gpus = counted.gpus.map((g) => ({ ...g }));
+      if (this.wantsPrograms) {
+        if (this.ps) this.ps.poll();
+        stats.consumers = copyEntries(this.counters ? (counted ? counted.programs : null) : this.ps.latest);
+      }
       ticks += 1;
       if (ticks % 4 === 0) this.links.forEach((l) => l.checkHealth(now));
       this.update(LOCAL_ID, { state: 'local', reason: null }, stats, now);
@@ -542,6 +990,8 @@ class SystemMonitor extends EventEmitter {
     this.timer = null;
     this.links.forEach((l) => l.stop());
     this.links = [];
+    if (this.counters) this.counters.stop();
+    if (this.ps) this.ps.latest = null;
     if (!this.isDemo) this.machines = [];
   }
 
@@ -566,30 +1016,45 @@ class SystemMonitor extends EventEmitter {
 // ---------------------------------------------------------------------------
 // 调试截图用的示例
 
+/** 示例截图里各台展开哪一样。 */
+const DEMO_EXPANDED = { [LOCAL_ID]: 'gpu', b: 'cpu', c: 'gpu' };
+
 function demoMachines(now = Date.now()) {
   const gb = 1073741824;
+  const mb = 1048576;
   const disk = (mount, used, available) => ({ mount, used: used * gb, available: available * gb });
   const stats = (s) => ({ ...emptyStats(), ...s });
+  const program = (name, cpu, memory, gpu, diskRead = 0, diskWrite = 0) => usageEntry(name, { cpu, memory: memory * mb, gpu, diskRead, diskWrite, processes: 1 });
+  const user = (name, cpu, memory, gpu = null, gpuMemory = 0, gpuCards = []) => usageEntry(name, { cpu, memory: memory * gb, gpu, gpuMemory: gpuMemory * gb, gpuCards, processes: 3 });
   return [
     { id: LOCAL_ID, name: '本机', link: { state: 'local', reason: null }, updated: now,
       stats: stats({ cpu: 0.23, memoryUsed: 11 * gb, memoryTotal: 16 * gb, disks: [disk(process.platform === 'win32' ? 'C:' : '/', 280, 180)],
-        homeMount: process.platform === 'win32' ? 'C:' : '/', load: process.platform === 'win32' ? null : 2.31, cores: 10 }) },
+        homeMount: process.platform === 'win32' ? 'C:' : '/', load: process.platform === 'win32' ? null : 2.31, cores: 10,
+        gpus: [{ utilization: 0.31, memoryUsed: 2 * gb + 400 * mb, memoryTotal: 0 }],
+        consumers: [
+          program('浏览器', 0.92, 3100, 0.12, 1200000, 300000), program('桌面窗口管理器', 0.41, 820, 0.14),
+          program('照片', 0.18, 640, 0.04, 8400000), program('浮窗待办', 0.02, 90, 0.003), program('音乐', 0.05, 310, 0),
+        ] }) },
     { id: 'a', name: '计算节点', link: { state: 'online', reason: null }, updated: now,
       stats: stats({ cpu: 0.02, memoryUsed: 9 * gb, memoryTotal: 376 * gb, disks: [disk('/', 296, 560), disk('/scratch_ssd', 2855, 620)],
         homeMount: '/', load: 0.19, cores: 80 }) },
     { id: 'b', name: 'lab-0', link: { state: 'online', reason: null }, updated: now,
       stats: stats({ cpu: 0.77, memoryUsed: 705 * gb, memoryTotal: 1511 * gb,
-        disks: [disk('/', 28358, 6800), disk('/home', 34436, 700), disk('/data', 117363, 5200)], homeMount: '/home', load: 111.2, cores: 144 }) },
+        disks: [disk('/', 28358, 6800), disk('/home', 34436, 700), disk('/data', 117363, 5200)], homeMount: '/home', load: 111.2, cores: 144,
+        consumers: [user('alice', 64.2, 380), user('bob', 31.5, 210), user('carol', 12.0, 72), user('root', 0.6, 18)] }) },
     { id: 'c', name: 'lab-1', link: { state: 'online', reason: null }, updated: now,
       stats: stats({ cpu: 0.0, memoryUsed: 8 * gb, memoryTotal: 376 * gb, disks: [disk('/', 272, 590), disk('/home', 25705, 620)],
-        homeMount: '/home', load: 0.03, cores: 96, gpus: [{ utilization: 0.35, memoryUsed: 3 * gb, memoryTotal: 12 * gb }] }) },
+        homeMount: '/home', load: 0.03, cores: 96, gpus: [{ utilization: 0.35, memoryUsed: 3 * gb, memoryTotal: 12 * gb }],
+        consumers: [user('dave', 1.0, 6, 0.35, 3, [0]), user('root', 0.1, 2)] }) },
     { id: 'd', name: '另一台', link: { state: 'offline', reason: '连接超时' }, stats: emptyStats(), updated: null },
   ];
 }
 
 module.exports = {
-  emptyStats, diskTotal, diskFraction, memoryFraction, primaryDisk,
+  emptyStats, diskTotal, diskFraction, memoryFraction, primaryDisk, gpuFraction,
+  RESOURCES, usageEntry, amount, topConsumers,
   LocalSampler, RemoteStatsParser, RemoteLink, REMOTE_SCRIPT, isValidHost, findSSH, sshArguments, describeSSHError,
+  programName, parsePS, programsFromPS, PSPrograms, CounterParser, summarizeCounters, countersScript, WinCounters,
   SERVERS_GUIDE, serversFile, serversGuideFile, writeServersGuide, loadServers,
-  SystemMonitor, LOCAL_ID, demoMachines,
+  SystemMonitor, LOCAL_ID, DEMO_EXPANDED, demoMachines,
 };
