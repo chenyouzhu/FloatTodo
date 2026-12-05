@@ -4,6 +4,11 @@ let arguments = CommandLine.arguments
 // 和服务器的连接断开时，往管道里写东西不该让整个应用退出。
 signal(SIGPIPE, SIG_IGN)
 
+// 命令行：FloatTodo add … / list / help（见 CLI.swift）。
+if let code = CommandLineTool.runIfCommand(arguments) {
+    exit(code)
+}
+
 // 调试入口：--selftest 跑数据逻辑自检；--snapshot <png> 把界面渲染成图片。
 if arguments.contains("--selftest") {
     exit(SelfTest.run() ? 0 : 1)
@@ -90,6 +95,8 @@ if let i = arguments.firstIndex(of: "--snapshot"), arguments.indices.contains(i 
     if let o = arguments.firstIndex(of: "--summary-offset"), arguments.indices.contains(o + 1), let value = Int(arguments[o + 1]) {
         snapshot?.summaryOffset = value
     }
+    // --view plan：「AI 安排」窗口；--plan-demo 放一份示例结果。
+    snapshot?.planDemo = arguments.contains("--plan-demo")
     WindowDragArea.debugTint = arguments.contains("--drag-tint")
     let directory = FileManager.default.temporaryDirectory
         .appendingPathComponent("FloatTodo-snapshot-\(UUID().uuidString)", isDirectory: true)
@@ -117,10 +124,23 @@ if let i = arguments.firstIndex(of: "--snapshot"), arguments.indices.contains(i 
         store.add("读一篇文献", category: "paper")
         store.add("预约共聚焦显微镜", category: "experiment")
         if !arguments.contains("--no-due") {
-            store.setDue(id("回复导师"), DueDate(Date()))
+            // 时间示例：今天要做的（不定几点）、正在进行的一段、今天晚些时候的、两天后截止的、明天才出现的。
+            let now = Date()
+            let today = DueDate(now)
+            let minute = (DueDate(now, time: true).minuteOfDay ?? 12 * 60)
+            store.setDue(id("回复导师"), today)
             if !arguments.contains("--no-tags") {
-                store.rename(id("跑 Western"), to: "跑 Western blot，下午三点前上样 @明天15:00")
-                store.setDue(id("回复审稿"), DueDate(Date()).adding(days: -1))
+                let start = max(0, minute - minute % 30 - 30)
+                store.setDue(id("跑 Western"), DueDate(year: today.year, month: today.month, day: today.day,
+                                                       minuteOfDay: start, endMinuteOfDay: min(start + 150, 24 * 60 - 1)))
+                store.setDue(id("回复审稿"), today.adding(days: 2))
+                store.setDueKind(id("回复审稿"), .deadline)
+                let later = minute - minute % 60 + 180
+                if later + 60 < 24 * 60, let meeting = store.add("组会", category: nil) {
+                    store.setDue(meeting.id, DueDate(year: today.year, month: today.month, day: today.day,
+                                                     minuteOfDay: later, endMinuteOfDay: later + 60))
+                }
+                store.add("准备下周的课 @明天")
             }
         }
         store.setDaily(id("整理"), true)
@@ -188,12 +208,22 @@ if arguments.contains("--sys-demo") {
 
 system.debugExpandAll = arguments.contains("--sys-expand")
 
+// 「AI 安排」：Key 存在钥匙串里。调试、自测时用另一个名字，不碰正在用的 Key；
+// 还可以 --ai-key <key> 直接给一个（不存），--ai-endpoint <地址> 把接口换成本机的模拟服务。
+var aiOptions = AppController.AIOptions()
+if isTestRun {
+    aiOptions.keychainService = AIKeychain.service + ".debug"
+    if let i = arguments.firstIndex(of: "--ai-key"), arguments.indices.contains(i + 1) { aiOptions.testKey = arguments[i + 1] }
+    if let i = arguments.firstIndex(of: "--ai-endpoint"), arguments.indices.contains(i + 1) { aiOptions.testEndpoint = arguments[i + 1] }
+}
+
 let app = NSApplication.shared
 // 调试、自测时用另一份设置，也不登记全局快捷键（--hotkey-live 除外），免得影响正在用的那一份。
 let controller = AppController(store: store, planner: planner, ai: ai, system: system,
                                snapshot: snapshot, uiTest: arguments.contains("--uitest"),
                                defaults: isTestRun ? (UserDefaults(suiteName: "local.floattodo.debug") ?? .standard) : .standard,
-                               registerHotKey: !isTestRun || arguments.contains("--hotkey-live"))
+                               registerHotKey: !isTestRun || arguments.contains("--hotkey-live"),
+                               aiOptions: aiOptions)
 app.delegate = controller
 // 平时不占程序坞；--regular 仅调试用（让自动化测试工具能找到这个应用）。
 app.setActivationPolicy(arguments.contains("--regular") ? .regular : .accessory)

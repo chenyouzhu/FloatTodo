@@ -197,7 +197,7 @@ struct WeekSummary {
             let pending = items.filter { !$0.done }
             open = Open(pending: pending.count,
                         urgent: pending.lazy.filter { $0.urgent }.count,
-                        overdue: pending.lazy.filter { $0.due?.isOverdue(now, calendar: calendar) ?? false }.count)
+                        overdue: pending.lazy.filter { $0.isOverdue(now, calendar: calendar) }.count)
         }
 
         return WeekSummary(offset: offset, start: start, end: end, days: days, total: inWeek.count,

@@ -10,3 +10,6 @@ Signing/
 *.pem
 
 .DS_Store
+
+# Windows 版：下载的 Electron 和打包产物
+windows/.cache/

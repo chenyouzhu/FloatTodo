@@ -14,9 +14,11 @@ struct RowView: View {
     let grouped: Bool
     let store: TodoStore
     let ui: UIState
-    /// 现在几点（到期时间的显示跟着它变）。
+    /// 现在几点（时间的显示跟着它变）。
     let now: Date
     @Binding var dragging: UUID?
+    /// 能不能手动排序（按时间排的「今天的安排」「日程」里不能）。
+    var sortable = true
 
     @State private var editing = false
     @State private var draft = ""
@@ -44,12 +46,12 @@ struct RowView: View {
                 titleView
                 if let due = item.due {
                     Button { showDueMenu() } label: {
-                        DueLabel(due: due, now: now, done: item.done)
+                        DueLabel(due: due, kind: item.dueKind, now: now, done: item.done)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(item.done)
-                    .help(item.done ? "" : "到期时间，点击更改")
+                    .help(item.done ? "" : (item.dueKind == .deadline ? "截止日期，点击更改" : "安排的时间，点击更改"))
                 }
             }
             .padding(.top, 1)
@@ -95,7 +97,7 @@ struct RowView: View {
             provider.registerObject(item.title as NSString, visibility: .all)
             return provider
         }
-        .onDrop(of: [rowDragType],
+        .onDrop(of: sortable ? [rowDragType] : [],
                 delegate: RowDropDelegate(target: item.id, store: store, grouped: grouped, dragging: $dragging))
     }
 
@@ -186,8 +188,9 @@ struct RowView: View {
                     }, manage: { ui.editCategories = true }))
                 }
                 iconButton(item.due == nil ? "calendar" : "calendar.badge.clock",
-                           tint: item.due.map { DueStyle.color($0.state(now)) },
-                           help: item.due.map { "到期：\($0.label(now: now))，点击更改" } ?? "定一个到期时间") {
+                           tint: item.dueState(now).map { DueStyle.color($0) },
+                           help: item.due.map { (item.dueKind == .deadline ? "截止：" : "安排在：") + "\($0.label(now: now))，点击更改" }
+                               ?? "安排一个时间") {
                     showDueMenu()
                 }
             }
@@ -231,28 +234,34 @@ struct RowView: View {
                     withAnimation { store.setCategory(item.id, id) }
                 }, manage: { ui.editCategories = true })
             }
-            Menu("到期时间") {
-                DueChoices(current: item.due, choose: { due in
+            Menu("时间") {
+                DueChoices(current: item.due, kind: item.dueKind, choose: { due in
                     withAnimation { store.setDue(item.id, due) }
+                }, chooseKind: { kind in
+                    withAnimation { store.setDueKind(item.id, kind) }
                 }, custom: { editDue() })
             }
         }
         Button(item.daily ? "取消每天重复" : "设为每天重复") { store.setDaily(item.id, !item.daily) }
         Divider()
-        Button("移到最前") { withAnimation { store.moveToTop(item.id, grouped: grouped) } }
-        Button("上移") { withAnimation { store.moveUp(item.id, grouped: grouped) } }
-        Button("下移") { withAnimation { store.moveDown(item.id, grouped: grouped) } }
-        Divider()
+        if sortable {
+            Button("移到最前") { withAnimation { store.moveToTop(item.id, grouped: grouped) } }
+            Button("上移") { withAnimation { store.moveUp(item.id, grouped: grouped) } }
+            Button("下移") { withAnimation { store.moveDown(item.id, grouped: grouped) } }
+            Divider()
+        }
         Button("删除", role: .destructive) { withAnimation { store.delete(item.id) } }
     }
 
     private func showDueMenu() {
-        PopupMenu.show(PopupMenu.dueItems(current: item.due, now: Date(), choose: { due in
+        PopupMenu.show(PopupMenu.dueItems(current: item.due, kind: item.dueKind, now: Date(), choose: { due in
             withAnimation(.easeInOut(duration: 0.18)) { store.setDue(item.id, due) }
+        }, chooseKind: { kind in
+            withAnimation(.easeInOut(duration: 0.18)) { store.setDueKind(item.id, kind) }
         }, custom: { editDue() }))
     }
 
-    /// 在这一行下面打开改日期和时间的小卡片。
+    /// 在这一行下面打开改时间的小卡片。
     private func editDue() {
         if item.due == nil { store.setDue(item.id, DueDate(Date())) }
         withAnimation(.easeInOut(duration: 0.18)) { ui.dueEditing = .item(item.id) }

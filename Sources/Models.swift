@@ -12,13 +12,15 @@ struct TodoItem: Identifiable, Codable, Equatable {
     var category: String?
     /// 紧急：排在同组的最前面，并带一面红旗。
     var urgent: Bool
-    /// 到期时间；nil 表示没有期限。
+    /// 时间；nil 表示不定时间的普通待办（一直显示）。
     var due: DueDate?
+    /// 时间是「安排在这天做」（到那天才显示）还是「截止日期」（一直显示）。
+    var dueKind: DueKind
     var createdAt: Date
     var doneAt: Date?
 
     init(id: UUID = UUID(), title: String, done: Bool = false, daily: Bool = false,
-         category: String? = nil, urgent: Bool = false, due: DueDate? = nil,
+         category: String? = nil, urgent: Bool = false, due: DueDate? = nil, dueKind: DueKind = .plan,
          createdAt: Date = Date(), doneAt: Date? = nil) {
         self.id = id
         self.title = title
@@ -26,7 +28,8 @@ struct TodoItem: Identifiable, Codable, Equatable {
         self.daily = daily
         self.category = category
         self.urgent = urgent
-        self.due = due
+        self.due = due.map { TodoItem.normalized($0, kind: dueKind) }
+        self.dueKind = dueKind
         self.createdAt = createdAt
         self.doneAt = doneAt
     }
@@ -40,10 +43,44 @@ struct TodoItem: Identifiable, Codable, Equatable {
         daily = try c.decodeIfPresent(Bool.self, forKey: .daily) ?? false
         category = try c.decodeIfPresent(String.self, forKey: .category)
         urgent = try c.decodeIfPresent(Bool.self, forKey: .urgent) ?? false
-        // 手动改文件时把到期时间写错了，就当没有期限，不让整个文件读不出来。
+        // 手动改文件时把时间写错了，就当没定时间，不让整个文件读不出来。
         due = ((try? c.decodeIfPresent(String.self, forKey: .due)) ?? nil).flatMap { DueDate(string: $0) }
+        // 1.1 版只有「到期时间」，一直显示：老文件里带时间的，照旧当截止日期。
+        dueKind = ((try? c.decodeIfPresent(String.self, forKey: .dueKind)) ?? nil).flatMap { DueKind(rawValue: $0) }
+            ?? (due == nil ? .plan : .deadline)
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         doneAt = try c.decodeIfPresent(Date.self, forKey: .doneAt)
+    }
+
+    /// 截止日期只有一个时刻，不带「到几点」。
+    static func normalized(_ due: DueDate, kind: DueKind) -> DueDate {
+        guard kind == .deadline, due.endMinuteOfDay != nil else { return due }
+        var result = due
+        result.endMinuteOfDay = nil
+        return result
+    }
+
+    /// 时间的状态：安排的按「那天 / 那段时间」算，截止的按期限算。没定时间是 nil。
+    func dueState(_ now: Date, calendar: Calendar = DueDate.calendar) -> DueDate.State? {
+        guard let due else { return nil }
+        return dueKind == .deadline ? due.state(now, calendar: calendar) : due.planState(now, calendar: calendar)
+    }
+
+    /// 还没做完，而且已经过期（安排的：那天或那段时间过去了）。
+    func isOverdue(_ now: Date, calendar: Calendar = DueDate.calendar) -> Bool {
+        !done && dueState(now, calendar: calendar) == .overdue
+    }
+
+    /// 安排在以后某一天的（还没到那天，先不在清单里显示）。
+    func isLater(_ now: Date, calendar: Calendar = DueDate.calendar) -> Bool {
+        guard dueKind == .plan, let due else { return false }
+        return due.dayOffset(from: now, calendar: calendar) > 0
+    }
+
+    /// 安排在今天的，或者安排在以前、还没做完的：排在清单最上面的「今天的安排」里。
+    func isAgenda(_ now: Date, calendar: Calendar = DueDate.calendar) -> Bool {
+        guard dueKind == .plan, let due else { return false }
+        return due.dayOffset(from: now, calendar: calendar) <= 0
     }
 }
 
@@ -95,8 +132,8 @@ enum TodoFilter: Equatable {
     case all
     case category(String)
     case urgent
-    /// 今天到期的和已经过期的。
-    case due
+    /// 日程：所有定了时间的（安排的和截止的），按日子排。
+    case schedule
 }
 
 /// 按类型分组后的一组待办；category 为 nil 的是「未分类」。
@@ -107,18 +144,22 @@ struct TodoGroup: Identifiable {
 }
 
 /// 输入时顺手写的标记：开头或结尾的「#类型名」归类，「!!」（或单独的一个「!」）标为紧急，
-/// 「@明天」「@周五 15:00」「@12-5」定到期时间。
+/// 「@明天」「@周五 14:00-16:00」「@12-5」安排时间，「@周五前」定截止日期。
 enum QuickEntry {
     struct Result: Equatable {
         var title: String
         var category: String?
         var urgent: Bool
         var due: DueDate? = nil
+        /// 写的是「@周五前」「@周五截止」：截止日期，不是安排在那天。
+        var deadline = false
     }
 
     private static let marks: Set<Character> = ["!", "！"]
     private static let hashes: Set<Character> = ["#", "＃"]
     private static let ats: Set<Character> = ["@", "＠"]
+    /// 「@周五前」「@12-5截止」：截止日期。
+    private static let deadlineSuffixes = ["截止前", "截止", "之前", "以前", "前"]
 
     static func parse(_ raw: String, categories: [TodoCategory],
                       now: Date = Date(), calendar: Calendar = DueDate.calendar) -> Result {
@@ -128,11 +169,20 @@ enum QuickEntry {
         var urgent = false
         var dueDay: DueDate?
         var dueMinute: Int?
+        var dueEnd: Int?
+        var deadline = false
 
-        /// 「@明天」「@15:00」这样的词读成到期时间；不是这种词就返回 nil。
-        func dueParts(_ word: Substring) -> DueParser.Parts? {
+        /// 「@明天」「@15:00」「@周五前」这样的词读成时间（第二项：是不是截止日期）；不是这种词就返回 nil。
+        func dueParts(_ word: Substring) -> (parts: DueParser.Parts, deadline: Bool)? {
             guard let first = word.first, ats.contains(first) else { return nil }
-            return DueParser.parts(String(word.dropFirst()), now: now, calendar: calendar)
+            let body = String(word.dropFirst())
+            if let parts = DueParser.parts(body, now: now, calendar: calendar) { return (parts, false) }
+            for suffix in deadlineSuffixes where body.hasSuffix(suffix) && body.count > suffix.count {
+                if let parts = DueParser.parts(String(body.dropLast(suffix.count)), now: now, calendar: calendar) {
+                    return (parts, true)
+                }
+            }
+            return nil
         }
 
         func trim() {
@@ -153,9 +203,13 @@ enum QuickEntry {
                     return true
                 }
             }
-            if let parts = dueParts(word) {
-                if let day = parts.date { dueDay = day }
-                if let minute = parts.minute { dueMinute = minute }
+            if let found = dueParts(word) {
+                if let day = found.parts.date { dueDay = day }
+                if let minute = found.parts.minute {
+                    dueMinute = minute
+                    dueEnd = found.parts.endMinute
+                }
+                if found.deadline { deadline = true }
                 return true
             }
             return false
@@ -169,12 +223,13 @@ enum QuickEntry {
             let head = text.prefix { !$0.isWhitespace }
             if consume(head) {
                 text = text.dropFirst(head.count)
-                // 「@明天 15:00 开会」：日期后面紧跟着的时间也算进来。
-                if let parts = dueParts(head), parts.date != nil, parts.minute == nil {
+                // 「@明天 15:00 开会」「@周四 14:00-16:00 组会」：日期后面紧跟着的时间也算进来。
+                if let found = dueParts(head), found.parts.date != nil, found.parts.minute == nil {
                     trim()
                     let next = text.prefix { !$0.isWhitespace }
-                    if let minute = DueParser.time(String(next)) {
-                        dueMinute = minute
+                    if let range = DueParser.timeRange(String(next)) {
+                        dueMinute = range.start
+                        dueEnd = range.end
                         text = text.dropFirst(next.count)
                     }
                 }
@@ -188,14 +243,16 @@ enum QuickEntry {
                 changed = true
                 continue
             }
-            // 结尾是「@明天 15:00」：时间前面那个词是日期。
-            if let minute = DueParser.time(String(tail)) {
+            // 结尾是「@明天 15:00」「@周四 14:00-16:00」：时间前面那个词是日期。
+            if let range = DueParser.timeRange(String(tail)) {
                 var rest = text.dropLast(tailLength)
                 while let last = rest.last, last.isWhitespace { rest.removeLast() }
                 let previousLength = rest.reversed().prefix { !$0.isWhitespace }.count
-                if let parts = dueParts(rest.suffix(previousLength)), let day = parts.date, parts.minute == nil {
+                if let found = dueParts(rest.suffix(previousLength)), let day = found.parts.date, found.parts.minute == nil {
                     dueDay = day
-                    dueMinute = minute
+                    dueMinute = range.start
+                    dueEnd = range.end
+                    if found.deadline { deadline = true }
                     text = rest.dropLast(previousLength)
                     changed = true
                 }
@@ -216,8 +273,8 @@ enum QuickEntry {
         trim()
         // 去掉标记后什么都不剩，就当它不是标记，原样保留。
         guard !text.isEmpty else { return Result(title: original, category: nil, urgent: false) }
-        let due = DueParser.compose(DueParser.Parts(date: dueDay, minute: dueMinute), now: now, calendar: calendar)
-        return Result(title: String(text), category: category, urgent: urgent, due: due)
+        let due = DueParser.compose(DueParser.Parts(date: dueDay, minute: dueMinute, endMinute: dueEnd), now: now, calendar: calendar)
+        return Result(title: String(text), category: category, urgent: urgent, due: due, deadline: due != nil && deadline)
     }
 }
 
@@ -279,36 +336,108 @@ final class TodoStore: ObservableObject {
         case .all: return true
         case .urgent: return item.urgent
         case .category(let id): return categoryID(of: item) == id
-        case .due: return isDueNow(item)
+        case .schedule: return item.due != nil
         }
     }
 
-    /// 今天到期，或者已经过期。
-    private func isDueNow(_ item: TodoItem) -> Bool {
-        guard let due = item.due else { return false }
-        return due.dayOffset(from: clock()) <= 0
+    /// 这一条现在在不在清单里（安排在以后某天的，到那天才出现；在「日程」里一直看得到）。
+    func isShown(_ item: TodoItem, filter: TodoFilter = .all) -> Bool {
+        matches(item, filter) && (filter == .schedule || item.done || !item.isLater(clock()))
     }
 
-    /// 未完成的待办：紧急的排在前面，其余保持手动排的顺序。只看「到期」时按到期的先后排。
+    /// 按时间先后排（同一时刻的保持原来的顺序）：日子早的在前；同一天里定了几点的按几点排，没定几点的排在后面。
+    private func byTime(_ list: [TodoItem]) -> [TodoItem] {
+        func key(_ item: TodoItem) -> (Date, Int) {
+            guard let due = item.due else { return (.distantFuture, 0) }
+            return (due.startOfDay(), due.minuteOfDay ?? 24 * 60)
+        }
+        return list.enumerated().sorted { a, b in
+            let left = key(a.element)
+            let right = key(b.element)
+            if left != right { return left < right }
+            return a.offset < b.offset
+        }.map { $0.element }
+    }
+
+    /// 清单最上面「今天的安排」：安排在今天的，和以前安排了、还没做完的，按时间先后排。
+    func agenda(filter: TodoFilter = .all) -> [TodoItem] {
+        guard filter != .schedule else { return [] }
+        let now = clock()
+        return byTime(items.filter { !$0.done && $0.isAgenda(now) && matches($0, filter) })
+    }
+
+    /// 未完成的普通待办（不定时间的和带截止日期的）：紧急的排在前面，其余保持手动排的顺序。
+    /// 「今天的安排」另外列，安排在以后的先不列。只看「日程」时列出所有定了时间的，按时间先后排。
     func pending(filter: TodoFilter = .all) -> [TodoItem] {
-        let open = items.filter { !$0.done && matches($0, filter) }
-        if filter == .due {
-            return open.enumerated().sorted { a, b in
-                let left = a.element.due?.deadline() ?? .distantFuture
-                let right = b.element.due?.deadline() ?? .distantFuture
-                return left == right ? a.offset < b.offset : left < right
-            }.map { $0.element }
+        if filter == .schedule {
+            return byTime(items.filter { !$0.done && matches($0, filter) })
         }
+        let open = items.filter { !$0.done && isRegular($0) && matches($0, filter) }
         return open.filter { $0.urgent } + open.filter { !$0.urgent }
     }
 
-    /// 还没做完的待办里，今天到期和已经过期的有几条。
-    var dueCount: Int { items.lazy.filter { !$0.done && self.isDueNow($0) }.count }
+    /// 普通待办：不定时间的，或者带截止日期的（安排在某天的不算）。
+    private func isRegular(_ item: TodoItem) -> Bool { item.due == nil || item.dueKind == .deadline }
 
-    /// 还没做完、已经过期的待办，最早到期的在前。
+    /// 「日程」里的一天。
+    struct ScheduleDay: Identifiable, Equatable {
+        /// "overdue"，或者 yyyy-MM-dd
+        var id: String
+        var title: String
+        var overdue: Bool
+        var items: [TodoItem]
+    }
+
+    /// 「日程」：所有定了时间、还没做完的，按日子分开。已经过期的放在最前面一组。
+    func scheduleDays(_ items: [TodoItem]? = nil) -> [ScheduleDay] {
+        let now = clock()
+        let list = items ?? pending(filter: .schedule)
+        var result: [ScheduleDay] = []
+        let late = list.filter { $0.isOverdue(now) }
+        if !late.isEmpty { result.append(ScheduleDay(id: "overdue", title: "已过期", overdue: true, items: late)) }
+        for item in list where !item.isOverdue(now) {
+            guard let due = item.due else { continue }
+            let key = TodoStore.dayString(due.startOfDay())
+            if let i = result.firstIndex(where: { $0.id == key }) {
+                result[i].items.append(item)
+            } else {
+                result.append(ScheduleDay(id: key, title: TodoStore.scheduleTitle(due, now: now), overdue: false, items: [item]))
+            }
+        }
+        return result
+    }
+
+    /// 「今天 · 12月3日 周四」「明天 · 12月4日 周五」「12月15日 周二」。
+    static func scheduleTitle(_ due: DueDate, now: Date) -> String {
+        let date = "\(due.month)月\(due.day)日 \(due.weekdayName())"
+        switch due.dayOffset(from: now) {
+        case 0: return "今天 · " + date
+        case 1: return "明天 · " + date
+        case 2: return "后天 · " + date
+        default:
+            let thisYear = DueDate.calendar.component(.year, from: now)
+            return due.year == thisYear ? date : "\(due.year)年" + date
+        }
+    }
+
+    /// 还没做完、定了时间的有几条（「日程」标签上的数字）。
+    var scheduleCount: Int { items.lazy.filter { !$0.done && $0.due != nil }.count }
+
+    /// 安排在以后、现在还没显示出来的有几条。
+    var laterCount: Int {
+        let now = clock()
+        return items.lazy.filter { !$0.done && $0.isLater(now) }.count
+    }
+
+    /// 现在清单里看得到的（不算安排在以后的）：进度和「几/几」按这些算。
+    var shownItems: [TodoItem] {
+        let now = clock()
+        return items.filter { $0.done || !$0.isLater(now) }
+    }
+
+    /// 还没做完、已经过期的，最早的在前。
     func overdue(_ now: Date) -> [TodoItem] {
-        items.filter { !$0.done && ($0.due?.isOverdue(now) ?? false) }
-            .sorted { ($0.due?.deadline() ?? .distantFuture) < ($1.due?.deadline() ?? .distantFuture) }
+        byTime(items.filter { $0.isOverdue(now) })
     }
 
     /// 写了几点的待办里，在 (after, upTo] 这段时间内到点的（用来在到点时提醒）。
@@ -360,19 +489,43 @@ final class TodoStore: ObservableObject {
 
     // MARK: 编辑
 
-    /// 添加一条。标题里开头或结尾的「#类型名」「!!」「@明天」会被当作标记（见 QuickEntry）。
+    /// 添加一条。标题里开头或结尾的「#类型名」「!!」「@明天」「@周五前」会被当作标记（见 QuickEntry）。
     @discardableResult
-    func add(_ rawTitle: String, category: String? = nil, urgent: Bool = false, due: DueDate? = nil) -> TodoItem? {
+    func add(_ rawTitle: String, category: String? = nil, urgent: Bool = false,
+             due: DueDate? = nil, dueKind: DueKind = .plan) -> TodoItem? {
         let parsed = QuickEntry.parse(rawTitle, categories: categories, now: clock())
         guard !parsed.title.isEmpty else { return nil }
         let item = TodoItem(title: parsed.title,
                             category: self.category(parsed.category ?? category)?.id,
                             urgent: parsed.urgent || urgent,
                             due: parsed.due ?? due,
+                            dueKind: parsed.due != nil ? (parsed.deadline ? .deadline : .plan) : dueKind,
                             createdAt: clock())
         items.insert(item, at: firstDoneIndex)
         save()
         return item
+    }
+
+    /// 一次加好几条已经整理好的待办（AI 安排的、命令行交过来的）。标题原样用，不再读里面的标记。
+    @discardableResult
+    func add(planned list: [PlannedTask]) -> [TodoItem] {
+        let now = clock()
+        var added: [TodoItem] = []
+        for task in list {
+            let title = task.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { continue }
+            let resolved = task.resolved(now: now)
+            let categoryID = task.category.flatMap { name in
+                categories.first { $0.name.lowercased() == name.lowercased() }?.id
+            }
+            added.append(TodoItem(title: title, daily: task.daily ?? false, category: categoryID,
+                                  urgent: task.urgent ?? false, due: resolved.due, dueKind: resolved.kind,
+                                  createdAt: now))
+        }
+        guard !added.isEmpty else { return [] }
+        items.insert(contentsOf: added, at: firstDoneIndex)
+        save()
+        return added
     }
 
     func toggle(_ id: UUID) {
@@ -396,7 +549,10 @@ final class TodoStore: ObservableObject {
             item.title = parsed.title
             if let category = parsed.category { item.category = category }
             if parsed.urgent { item.urgent = true }
-            if let due = parsed.due { item.due = due }
+            if let due = parsed.due {
+                item.dueKind = parsed.deadline ? .deadline : .plan
+                item.due = TodoItem.normalized(due, kind: item.dueKind)
+            }
             guard item != items[i] else { return }
             items[i] = item
         }
@@ -424,8 +580,18 @@ final class TodoStore: ObservableObject {
     }
 
     func setDue(_ id: UUID, _ due: DueDate?) {
-        guard let i = index(of: id), items[i].due != due else { return }
-        items[i].due = due
+        guard let i = index(of: id) else { return }
+        let value = due.map { TodoItem.normalized($0, kind: items[i].dueKind) }
+        guard items[i].due != value else { return }
+        items[i].due = value
+        save()
+    }
+
+    /// 改成「安排」或「截止」。改成截止时去掉「到几点」。
+    func setDueKind(_ id: UUID, _ kind: DueKind) {
+        guard let i = index(of: id), items[i].dueKind != kind else { return }
+        items[i].dueKind = kind
+        items[i].due = items[i].due.map { TodoItem.normalized($0, kind: kind) }
         save()
     }
 
@@ -586,13 +752,15 @@ final class TodoStore: ObservableObject {
 
     /// 界面上和第 i 条排在同一段里的那些：完成状态相同；未完成的还要同样紧急，
     /// 按类型分组显示时还要同一类型。只在这些之间调整顺序，界面上才看得出变化。
+    /// 定了日子的「安排」按时间排，不参与手动排序。
     private func peers(of i: Int, grouped: Bool) -> [Int] {
         let item = items[i]
+        guard item.done || isRegular(item) else { return [i] }
         return items.indices.filter { j in
             let other = items[j]
             guard other.done == item.done else { return false }
             if item.done { return true }
-            guard other.urgent == item.urgent else { return false }
+            guard isRegular(other), other.urgent == item.urgent else { return false }
             return !grouped || categoryID(of: other) == categoryID(of: item)
         }
     }
@@ -603,6 +771,16 @@ final class TodoStore: ObservableObject {
         guard let position = group.firstIndex(of: i), group.indices.contains(position + offset) else { return }
         items.swapAt(i, group[position + offset])
         save()
+    }
+
+    /// 只读：看一眼文件夹里的清单和类型，不整理、不保存（命令行用，免得和开着的浮窗抢着写文件）。
+    static func peek(directory: URL) -> (items: [TodoItem], categories: [TodoCategory]) {
+        let url = directory.appendingPathComponent("todos.json")
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let data = try? Data(contentsOf: url),
+              let file = try? decoder.decode(StoreFile.self, from: data) else { return ([], defaultCategories) }
+        return (file.items, file.categories ?? defaultCategories)
     }
 
     private func load() {

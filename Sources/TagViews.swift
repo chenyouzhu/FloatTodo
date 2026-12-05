@@ -152,7 +152,7 @@ struct FlowLayout: SwiftUI.Layout {
 
 // MARK: - 筛选条
 
-/// 待办上方的一排小标签：全部 / 各个类型 / 紧急。点一下只看那一部分，再点一下回到全部。
+/// 待办上方的一排小标签：全部 / 各个类型 / 紧急 / 日程。点一下只看那一部分，再点一下回到全部。
 /// 同时也是颜色图例。
 struct TodoFilterBar: View {
     @ObservedObject var store: TodoStore
@@ -175,12 +175,12 @@ struct TodoFilterBar: View {
                     toggle(.urgent)
                 }
             }
-            // 今天到期和已经过期的。
-            if store.dueCount > 0 || ui.filter == .due {
-                FilterChip(title: "到期", count: store.dueCount, tint: DueStyle.color(.today),
-                           symbol: "clock.fill", selected: ui.filter == .due,
-                           hint: "今天到期和已经过期的") {
-                    toggle(.due)
+            // 所有定了时间的（安排的和截止的），按日子排。
+            if store.scheduleCount > 0 || ui.filter == .schedule {
+                FilterChip(title: "日程", count: store.scheduleCount, tint: DueStyle.color(.today),
+                           symbol: "calendar", selected: ui.filter == .schedule,
+                           hint: "所有定了时间的待办（包括安排在以后的）") {
+                    toggle(.schedule)
                 }
             }
             Button {

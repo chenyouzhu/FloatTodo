@@ -81,10 +81,44 @@ enum DueSelfTest {
         let sunday = DuePresets.list(now: at(12, 6, 10)).map { $0.title }
         check(sunday == ["今天", "明天 · 周一", "后天 · 周二", "一周后 · 12月13日"], "菜单：周日时「下周一」就是明天，不重复列：\(sunday)")
 
-        // 清单
+        // 时间段：「14:00-16:00」
+        check(due("2026-12-05 14:00-16:00").string == "2026-12-05 14:00-16:00" && due("2026-12-05 14:00-16:00").endMinuteOfDay == 960
+              && due("2026-12-05 16:00-14:00").string == "2026-12-05 16:00" && DueDate(string: "2026-12-05 14:00-") == nil,
+              "时间段：文件里写成「2026-12-05 14:00-16:00」；结束比开始早的当没写")
+        check(due("2026-12-03 14:00-16:00").label(now: now) == "明天 14:00–16:00" && due("2026-12-02 09:00").timeText == "09:00",
+              "时间段：显示成「明天 14:00–16:00」")
+        let ranges = ["14:00-16:00", "下午2点到4点", "9-11点", "下午2-4点", "14:00~15:30", "15:00-14:00", "3点-5点", "14:00", "明天"]
+            .map { DueParser.timeRange($0).map { "\($0.start)-\($0.end.map(String.init) ?? "")" } ?? "x" }
+        check(ranges == ["840-960", "840-960", "540-660", "840-960", "840-930", "900-", "180-300", "840-", "x"],
+              "时间段：「14:00-16:00」「下午2点到4点」「9-11点」都认：\(ranges)")
+        let rangeDays = ["9-11点", "8-9点", "明天14:00-16:00", "周五 下午2点到4点", "12-5 9:00-10:30"].map(read)
+        check(rangeDays == ["2026-12-02 09:00-11:00", "2026-12-03 08:00-09:00", "2026-12-03 14:00-16:00",
+                            "2026-12-04 14:00-16:00", "2026-12-05 09:00-10:30"],
+              "时间段：没写哪天的，这段时间还没过去就是今天，过去了就是明天：\(rangeDays)")
+
+        // 安排的状态：今天还没到点、正在这段时间里、已经过去
+        check(due("2026-12-02 14:00-16:00").planState(now) == .today && due("2026-12-02 09:00-11:00").planState(now) == .now
+              && due("2026-12-02 08:00-09:30").planState(now) == .overdue && due("2026-12-02 09:00").planState(now) == .now
+              && due("2026-12-02").planState(now) == .today && due("2026-12-01").planState(now) == .overdue
+              && due("2026-12-03 09:00").planState(now) == .upcoming,
+              "安排：今天还没到点、正在进行、已经过去、以后")
+
+        // 输入时写的「@…」：安排和截止
+        func kindEntry(_ text: String) -> String {
+            let r = QuickEntry.parse(text, categories: cats, now: now)
+            return "\(r.title)|\(r.due?.string ?? "-")|\(r.deadline ? "截止" : "安排")"
+        }
+        let kinds = ["组会 @周四 14:00-16:00", "@明天 下午2点到4点 跑胶", "@周五前 交稿", "交稿 @12-10截止", "写总结 @明天之前", "看 @前天", "@9-11点 上课"]
+            .map(kindEntry)
+        check(kinds == ["组会|2026-12-03 14:00-16:00|安排", "跑胶|2026-12-03 14:00-16:00|安排", "交稿|2026-12-04|截止",
+                        "交稿|2026-12-10|截止", "写总结|2026-12-03|截止", "看 @前天|-|安排", "上课|2026-12-02 09:00-11:00|安排"],
+              "标记：「@周四 14:00-16:00」是安排，「@周五前」「@12-10截止」是截止日期：\(kinds)")
+
+        // 清单：今天的安排、普通待办、以后的安排、日程
         let clock: () -> Date = { now }
         func item(_ store: TodoStore, _ title: String) -> TodoItem? { store.items.first { $0.title == title } }
         func id(_ store: TodoStore, _ title: String) -> UUID { store.items.first { $0.title == title }!.id }
+        func titles(_ list: [TodoItem]) -> [String] { list.map { $0.title } }
         let dir = root.appendingPathComponent("due", isDirectory: true)
         let store = TodoStore(directory: dir, clock: clock)
         store.add("A")
@@ -94,45 +128,77 @@ enum DueSelfTest {
         store.add("E @9:00", due: due("2026-12-20"))
         store.add("F", urgent: true, due: due("2026-12-02 09:00"))
         store.add("G", due: due("2026-12-02"))
+        store.add("H @周五前")
+        store.add("I", due: due("2026-12-01"), dueKind: .deadline)
+        store.add("J @14:00-16:00")
         check(item(store, "B")?.due == due("2026-12-02 15:00") && item(store, "C")?.due == due("2026-12-03")
-              && item(store, "D @昨天的事")?.due == due("2026-12-01") && item(store, "E")?.due == due("2026-12-03 09:00"),
-              "到期：添加时可以带上到期时间；标题里写了「@…」的以写的为准")
-        check(store.pending(filter: .due).map { $0.title } == ["D @昨天的事", "F", "B", "G"] && store.dueCount == 4,
-              "到期：只看「到期」时列出今天到期和已过期的，按到期的先后排：\(store.pending(filter: .due).map { $0.title })")
-        check(store.overdue(now).map { $0.title } == ["D @昨天的事", "F"], "到期：已过期的是昨天那条和今天九点那条")
-        check(store.becameDue(after: at(12, 2, 9, 30), upTo: at(12, 2, 15)).map { $0.title } == ["B"]
+              && item(store, "E")?.due == due("2026-12-03 09:00") && item(store, "H")?.dueKind == .deadline
+              && item(store, "C")?.dueKind == .plan && item(store, "J")?.due == due("2026-12-02 14:00-16:00"),
+              "清单：添加时可以带上时间；标题里写了「@…」的以写的为准；「@周五前」是截止")
+        check(titles(store.agenda()) == ["D @昨天的事", "F", "J", "B", "G"],
+              "清单：「今天的安排」按时间排，以前没做完的在最前，没定几点的在最后：\(titles(store.agenda()))")
+        check(titles(store.pending()) == ["A", "H", "I"],
+              "清单：普通待办是不定时间的和截止的，安排在以后的先不列：\(titles(store.pending()))")
+        check(store.laterCount == 2 && !store.isShown(item(store, "C")!) && store.isShown(item(store, "C")!, filter: .schedule)
+              && store.isShown(item(store, "H")!) && store.shownItems.count == 8,
+              "清单：「C」「E」安排在明天，今天先不显示，在「日程」里看得到")
+        let schedule = store.scheduleDays()
+        check(schedule.map { $0.id } == ["overdue", "2026-12-02", "2026-12-03", "2026-12-04"]
+              && schedule.map { $0.title } == ["已过期", "今天 · 12月2日 周三", "明天 · 12月3日 周四", "后天 · 12月4日 周五"]
+              && schedule.map { titles($0.items) } == [["D @昨天的事", "I"], ["F", "J", "B", "G"], ["E", "C"], ["H"]]
+              && store.scheduleCount == 9,
+              "日程：按日子分开，已经过期的在最前面，每天里按时间排：\(schedule.map { titles($0.items) })")
+        check(titles(store.overdue(now)) == ["D @昨天的事", "I"], "清单：已过期的是昨天安排的那条和昨天截止的那条")
+        check(item(store, "F")?.dueState(now) == .now && item(store, "J")?.dueState(now) == .today
+              && item(store, "J")?.dueState(at(12, 2, 15, 30)) == .now && item(store, "J")?.dueState(at(12, 2, 16, 30)) == .overdue
+              && item(store, "H")?.dueState(now) == .upcoming && item(store, "I")?.dueState(now) == .overdue,
+              "清单：每一条的状态（正在做、还没到点、已经过去、截止的倒数）")
+        check(titles(store.becameDue(after: at(12, 2, 9, 30), upTo: at(12, 2, 15))) == ["B", "J"]
               && store.becameDue(after: at(12, 2, 15), upTo: at(12, 2, 16)).isEmpty
-              && store.nextDueMoment(after: now) == at(12, 2, 15),
-              "到期：到点提醒只管写了几点的，而且只提醒一次")
-        store.toggle(id(store, "B"))
-        check(store.nextDueMoment(after: now) == at(12, 3, 9) && store.dueCount == 3, "到期：做完的不再提醒，也不算在「到期」里")
-        store.toggle(id(store, "B"))
+              && store.nextDueMoment(after: now) == at(12, 2, 14),
+              "到点提醒：定了几点的到点时提醒一次")
+        store.toggle(id(store, "J"))
+        check(store.nextDueMoment(after: now) == at(12, 2, 15) && store.scheduleCount == 8, "到点提醒：做完的不再提醒，也不算在「日程」里")
+        store.toggle(id(store, "J"))
 
         store.setDue(id(store, "A"), due("2026-12-10"))
         store.rename(id(store, "G"), to: "G2 @周五 18:00")
+        store.rename(id(store, "H"), to: "H2 @12-10截止")
         store.setDue(id(store, "C"), nil)
-        check(item(store, "A")?.due == due("2026-12-10") && item(store, "G2")?.due == due("2026-12-04 18:00") && item(store, "C")?.due == nil,
-              "到期：可以改、可以去掉；改标题时写「@周五 18:00」也能改")
+        store.setDueKind(id(store, "J"), .deadline)
+        check(item(store, "A")?.due == due("2026-12-10") && item(store, "A")?.dueKind == .plan
+              && item(store, "G2")?.due == due("2026-12-04 18:00") && item(store, "G2")?.dueKind == .plan
+              && item(store, "H2")?.due == due("2026-12-10") && item(store, "H2")?.dueKind == .deadline
+              && item(store, "C")?.due == nil && item(store, "J")?.due == due("2026-12-02 14:00") && item(store, "J")?.dueKind == .deadline,
+              "清单：时间可以改、可以去掉；改成截止时去掉「到几点」；改标题时写「@周五 18:00」「@12-10截止」也能改")
+        check(titles(store.agenda()) == ["D @昨天的事", "F", "B"] && titles(store.pending()) == ["C", "H2", "I", "J"] && store.laterCount == 3,
+              "清单：改完以后各归各位：\(titles(store.agenda())) / \(titles(store.pending()))")
         let reopened = TodoStore(directory: dir, clock: clock)
-        check(reopened.items == store.items, "到期：重新打开后到期时间不变")
+        check(reopened.items == store.items, "清单：重新打开后时间和种类不变")
 
-        // 每天重复的待办：到期时间跟着挪到当天
+        // 每天重复的：时间跟着挪到当天
         store.setDaily(id(store, "B"), true)
         store.toggle(id(store, "B"))
         now = at(12, 4, 8)
         store.rolloverIfNeeded()
         check(item(store, "B")?.due == due("2026-12-04 15:00") && item(store, "B")?.done == false
-              && item(store, "A")?.due == due("2026-12-10") && item(store, "F")?.due == due("2026-12-02 09:00"),
-              "到期：每天重复的待办，到期时间每天跟着挪到当天，几点不变；别的不动")
+              && item(store, "A")?.due == due("2026-12-10") && item(store, "F")?.due == due("2026-12-02 09:00")
+              && store.agenda().first?.title == "D @昨天的事",
+              "清单：每天重复的，时间每天跟着挪到当天，几点不变；没做完的安排留着，算已过期")
 
-        // 老文件（没有到期时间这一项）
+        // 老文件
         let oldDir = root.appendingPathComponent("due-old", isDirectory: true)
         try? FileManager.default.createDirectory(at: oldDir, withIntermediateDirectories: true)
-        let old = #"{"version":1,"day":"2026-12-04","items":[{"title":"老的一条","urgent":true},{"title":"带期限的","due":"2026-12-24"}]}"#
+        let old = #"{"version":1,"day":"2026-12-04","items":[{"title":"老的一条","urgent":true},{"title":"带期限的","due":"2026-12-24"},{"title":"新写的","due":"2026-12-24 14:00-15:00","dueKind":"plan"}]}"#
         try? old.write(to: oldDir.appendingPathComponent("todos.json"), atomically: true, encoding: .utf8)
         let loaded = TodoStore(directory: oldDir, clock: clock)
-        check(item(loaded, "老的一条")?.due == nil && item(loaded, "老的一条")?.urgent == true && item(loaded, "带期限的")?.due == due("2026-12-24"),
-              "到期：老版本的文件照常能读；手写的到期时间也能读")
+        check(item(loaded, "老的一条")?.due == nil && item(loaded, "老的一条")?.urgent == true
+              && item(loaded, "带期限的")?.dueKind == .deadline && item(loaded, "带期限的")?.due == due("2026-12-24")
+              && item(loaded, "新写的")?.dueKind == .plan && item(loaded, "新写的")?.due == due("2026-12-24 14:00-15:00")
+              && loaded.isShown(item(loaded, "带期限的")!) && !loaded.isShown(item(loaded, "新写的")!),
+              "老文件：1.1 版的到期时间照旧当截止日期，一直显示")
+        let encoded = String(data: (try? JSONEncoder().encode(TodoItem(title: "x", due: due("2026-12-05 14:00-16:00")))) ?? Data(), encoding: .utf8) ?? ""
+        check(encoded.contains("\"dueKind\":\"plan\"") && encoded.contains("\"due\":\"2026-12-05 14:00-16:00\""), "文件：写进去的是一眼能看懂的文字")
 
         summary(root: root, check: check)
         hotKeys(check: check)

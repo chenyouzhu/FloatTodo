@@ -168,10 +168,58 @@ final class UITest {
             self.panel.orderFrontRegardless()
             self.controller.setCollapsedForTest(false)
         }
-        // 两个小窗口：能打开；关掉以后键盘还给之前在用的应用，不落到浮窗上。
-        var opened: NSWindow?
-        step("打开每周小结") {
+        // AI 安排：在输入栏写一段话，按 ⌘↩ 交给「AI 安排」窗口。
+        // 启动时给了 --ai-key 和 --ai-endpoint（本机的模拟服务）的话，接着测问 AI、加进清单；没给就只测窗口。
+        var countBeforeAI = 0
+        step("叫出输入栏") {
             self.check(self.panel.isVisible && !self.controller.isCollapsed && !self.panel.isKeyWindow, "浮窗恢复成展开的，不占键盘")
+            countBeforeAI = self.store.items.count
+            self.controller.hotKeyPressed()
+        }
+        step("写一段话，按 ⌘↩") {
+            self.check(self.panel.isKeyWindow && self.panel.firstResponder is NSTextView, "光标在输入栏里")
+            self.type("明天上午跑胶")
+            self.key(36, "\r", modifiers: .command)
+        }
+        step("「AI 安排」窗口打开了") {
+            let window = self.controller.planWindowForTest
+            let session = self.controller.planSessionForTest
+            self.check(window?.isVisible == true && window?.title == "AI 安排" && self.isFrontmostOrdinaryWindow(window),
+                       "按 ⌘↩ 打开了「AI 安排」窗口，排在最前面")
+            self.check(session?.text == "明天上午跑胶" && self.store.items.count == countBeforeAI,
+                       "写的话带到了窗口里，没有当成一条待办加进清单")
+            if session?.canRunForTest == true {
+                self.check(session?.isRunning == true || !(session?.drafts.isEmpty ?? true), "有 Key：直接开始问 AI")
+            } else {
+                self.check(session?.isRunning == false && session?.showSettings == true, "没有 Key：不发请求，展开设置让填 Key")
+            }
+        }
+        wait("等 AI 回答", timeout: 20) {
+            guard let session = self.controller.planSessionForTest, session.canRunForTest else { return true }
+            return !session.isRunning
+        }
+        step("加进浮窗") {
+            guard let session = self.controller.planSessionForTest, session.canRunForTest else { return }
+            self.check(session.drafts.count == 2 && session.note?.isEmpty == false && session.phase == .done,
+                       "AI 拆出了 2 条，还有一句说明：\(session.drafts.map(\.task.title)) \(session.phase)")
+            if session.drafts.count == 2 { session.drafts[1].include = false }
+            session.apply()
+            let added = Array(self.store.items.filter { !$0.done }.suffix(1))
+            self.check(self.store.items.count == countBeforeAI + 1 && added.first?.title == "跑胶"
+                       && added.first?.due?.string.hasSuffix("09:00-11:00") == true && added.first?.isLater(Date()) == true,
+                       "只加了勾上的那条，时间是明天 9–11 点：\(added.map { "\($0.title) \($0.due?.string ?? "-")" })")
+            self.check(session.drafts.isEmpty && session.text.isEmpty && session.added?.contains("1 条") == true,
+                       "加完以后窗口清空，说一声加了几条")
+        }
+        var opened: NSWindow?
+        step("关掉「AI 安排」") {
+            opened = self.controller.planWindowForTest
+            opened?.performClose(nil)
+        }
+        // 另外两个小窗口：能打开；关掉以后键盘还给之前在用的应用，不落到浮窗上。
+        step("打开每周小结") {
+            self.check(opened?.isVisible == false && !NSApp.isActive && !self.panel.isKeyWindow,
+                       "关掉「AI 安排」后，键盘还给了之前的应用：active=\(NSApp.isActive) panelKey=\(self.panel.isKeyWindow)")
             opened = self.controller.openWindowForTest("summary")
         }
         step("关掉每周小结") {
@@ -220,7 +268,23 @@ final class UITest {
         steps.append((name, body))
     }
 
+    /// 等到条件成立（最多等 timeout 秒）再走下一步。
+    private func wait(_ name: String, timeout: TimeInterval, until condition: @escaping () -> Bool) {
+        step(name) { [weak self] in self?.hold = (condition, Date().addingTimeInterval(timeout)) }
+    }
+
+    private var hold: (condition: () -> Bool, deadline: Date)?
+
     private func runNext() {
+        if let hold {
+            guard !hold.condition() && Date() < hold.deadline else {
+                if !hold.condition() { check(false, "等了太久，条件还没成立") }
+                self.hold = nil
+                return runNext()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.runNext() }
+            return
+        }
         guard !steps.isEmpty else {
             print(failures == 0 ? "UITEST PASS" : "UITEST FAILED (\(failures))")
             exit(failures == 0 ? 0 : 1)
@@ -287,9 +351,9 @@ final class UITest {
         }
     }
 
-    private func key(_ keyCode: UInt16, _ characters: String) {
+    private func key(_ keyCode: UInt16, _ characters: String, modifiers: NSEvent.ModifierFlags = []) {
         for type in [NSEvent.EventType.keyDown, .keyUp] {
-            guard let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [],
+            guard let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: modifiers,
                                                timestamp: ProcessInfo.processInfo.systemUptime,
                                                windowNumber: panel.windowNumber, context: nil,
                                                characters: characters, charactersIgnoringModifiers: characters,

@@ -166,6 +166,7 @@ enum SelfTest {
         TagSelfTest.run(root: root, check: check)
         DueSelfTest.run(root: root, check: check)
         AISelfTest.run(root: root, check: check)
+        PlanSelfTest.run(root: root, check: check)
         SystemSelfTest.run(root: root, check: check)
 
         print(failures == 0 ? "SELFTEST PASS" : "SELFTEST FAILED (\(failures))")

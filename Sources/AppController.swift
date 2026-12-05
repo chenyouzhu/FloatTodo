@@ -26,6 +26,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
         var view: String?
         /// 每周小结看哪一周：0 本周，-1 上周。
         var summaryOffset = 0
+        /// 「AI 安排」窗口里放一份示例结果。
+        var planDemo = false
+    }
+
+    /// 「AI 安排」用的东西：Key 存在钥匙串的哪个名字下；调试时可以直接给一个 Key、把接口换成本机的模拟服务。
+    struct AIOptions {
+        var keychainService = AIKeychain.service
+        var testKey: String?
+        var testEndpoint: String?
     }
 
     private enum Keys {
@@ -62,12 +71,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
     private var summaryModel: SummaryModel?
     private var hotKeyWindow: NSWindow?
     private var hotKeySettings: HotKeySettings?
+    private var planWindow: NSWindow?
+    private var planSession: PlanSession?
+    private let aiOptions: AIOptions
+    /// 盯着 inbox 文件夹：别的程序（命令行、Claude Code）放进来的待办马上加进清单。
+    private var inboxWatch: DispatchSourceFileSystemObject?
     /// 打开小窗口（每周小结、快捷键设置）之前正在用的应用，关掉以后把键盘还给它。
     private var previousApp: NSRunningApplication?
 
     init(store: TodoStore, planner: TimePlannerSource, ai: AIMonitor, system: SystemMonitor,
          snapshot: Snapshot? = nil, uiTest: Bool = false,
-         defaults: UserDefaults = .standard, registerHotKey: Bool = true) {
+         defaults: UserDefaults = .standard, registerHotKey: Bool = true, aiOptions: AIOptions = AIOptions()) {
         self.store = store
         self.planner = planner
         self.ai = ai
@@ -76,6 +90,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
         self.uiTest = uiTest
         self.defaults = defaults
         self.registerHotKey = registerHotKey
+        self.aiOptions = aiOptions
         super.init()
     }
 
@@ -96,6 +111,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
                 summaryModel?.step(snapshot.summaryOffset)
             } else if snapshot.view == "hotkey" {
                 extra = makeHotKeyWindow()
+            } else if snapshot.view == "plan" {
+                extra = makePlanWindow()
+                if snapshot.planDemo {
+                    planSession?.text = PlanSession.demoText
+                    planSession?.show(PlanSession.demoResult(now: Date()))
+                }
             }
             extra?.setFrameOrigin(NSPoint(x: -20000, y: -20000))
             extra?.orderFrontRegardless()
@@ -111,6 +132,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
         updateStatusBadge()
         observeEnvironment()
         watchDueTimes()
+        watchInbox()
         if uiTest {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
                 guard let self else { return }
@@ -159,6 +181,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
         ui.openHotKeySettings = { [weak self] in self?.openHotKeySettings(nil) }
         ui.editServers = { [weak self] in self?.editServers(nil) }
         ui.toggleDueSound = { [weak self] in self?.toggleDueSound(nil) }
+        ui.openPlanner = { [weak self] text in self?.openPlanner(text: text) }
         ui.caretToEnd = { [weak self] in
             guard let editor = self?.panel.firstResponder as? NSTextView else { return }
             editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
@@ -177,8 +200,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
             ui.editCategories = snapshot.editTags
             if snapshot.filter == "urgent" {
                 ui.setFilter(.urgent)
-            } else if snapshot.filter == "due" {
-                ui.setFilter(.due)
+            } else if snapshot.filter == "schedule" || snapshot.filter == "due" {
+                ui.setFilter(.schedule)
             } else if let name = snapshot.filter, let hit = store.categories.first(where: { $0.name == name }) {
                 ui.setFilter(.category(hit.id))
             }
@@ -186,7 +209,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
             if let n = snapshot.hoverRow, pending.indices.contains(n) { ui.debugHover = pending[n].id }
             if snapshot.dueEdit == "draft" {
                 var due = DueDate(Date()).adding(days: 1)
-                due.minuteOfDay = 15 * 60
+                due.minuteOfDay = 14 * 60
+                due.endMinuteOfDay = 16 * 60
                 ui.draftDue = due
                 ui.dueEditing = .draft
             } else if let n = snapshot.dueEdit.flatMap({ Int($0) }), pending.indices.contains(n) {
@@ -360,6 +384,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
         add(menu, "显示资源监控", #selector(toggleSystem(_:))).state = system.enabled ? .on : .off
         add(menu, "编辑服务器列表…", #selector(editServers(_:)))
         menu.addItem(.separator())
+        add(menu, "AI 安排…", #selector(openPlannerFromMenu(_:)))
         add(menu, "每周小结…", #selector(openSummary(_:)))
         add(menu, ui.hotKeyLabel.isEmpty ? "全局快捷键…" : "全局快捷键（\(ui.hotKeyLabel)）…", #selector(openHotKeySettings(_:)))
         add(menu, "待办到点时响一声", #selector(toggleDueSound(_:))).state = ui.dueSound ? .on : .off
@@ -548,7 +573,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
         // 快捷键窗口关掉时，如果正录到一半，就恢复原来的快捷键。
         if closing === hotKeyWindow { hotKeySettings?.cancelRecording() }
         // 小窗口都关掉以后，把键盘还给之前在用的应用（不然焦点会落到浮窗上）。
-        let stillOpen = [summaryWindow, hotKeyWindow].contains { $0 != nil && $0 !== closing && $0?.isVisible == true }
+        if closing === planWindow { planSession?.cancel() }
+        let stillOpen = [summaryWindow, hotKeyWindow, planWindow].contains { $0 != nil && $0 !== closing && $0?.isVisible == true }
         guard !stillOpen else { return }
         DispatchQueue.main.async { [weak self] in self?.returnToPreviousApp() }
     }
@@ -595,6 +621,69 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
         let window = makeSummaryWindow()
         if !window.isVisible { summaryModel?.showThisWeek() }
         present(window)
+    }
+
+    // MARK: AI 安排
+
+    private func makePlanWindow() -> NSWindow {
+        if let planWindow { return planWindow }
+        let session = PlanSession(store: store, defaults: defaults, keychainService: aiOptions.keychainService,
+                                  testKey: aiOptions.testKey, testEndpoint: aiOptions.testEndpoint)
+        session.onAdded = { [weak self] items in self?.plannedItemsAdded(items, source: nil) }
+        let window = UtilityWindow.make(title: "AI 安排", size: NSSize(width: 440, height: 600), resizable: true)
+        let host = NSHostingView(rootView: PlanView(session: session))
+        host.sizingOptions = [.minSize, .maxSize]
+        window.contentView = host
+        window.setContentSize(NSSize(width: 440, height: 600))
+        window.center()
+        window.delegate = self
+        planSession = session
+        planWindow = window
+        return window
+    }
+
+    /// 打开「AI 安排」窗口；从输入栏带了一段话过来的话，直接开始问。
+    func openPlanner(text: String?) {
+        let window = makePlanWindow()
+        present(window)
+        planSession?.start(with: text)
+    }
+
+    @objc private func openPlannerFromMenu(_ sender: Any?) {
+        openPlanner(text: nil)
+    }
+
+    /// 新加了一批待办（AI 安排的，或者 inbox 里来的）：在浮窗上说一声。
+    private func plannedItemsAdded(_ items: [TodoItem], source: String?) {
+        guard !items.isEmpty else { return }
+        let now = Date()
+        let later = items.filter { $0.isLater(now) }.count
+        var text = (source.map { "\($0)加了" } ?? "加了") + " \(items.count) 条待办"
+        if later > 0 { text += "，其中 \(later) 条安排在以后（点「日程」可以看）" }
+        ui.showNotice(text + "。", seconds: 6)
+    }
+
+    // MARK: 别的程序交过来的待办
+
+    private func watchInbox() {
+        collectInbox()
+        let folder = PlanInbox.folder(in: store.directory)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let fd = open(folder.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename], queue: .main)
+        source.setEventHandler { [weak self] in
+            // 文件可能还在改名，稍等一下再读。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self?.collectInbox() }
+        }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        inboxWatch = source
+    }
+
+    private func collectInbox() {
+        let added = PlanInbox.collect(into: store)
+        if !added.isEmpty { plannedItemsAdded(added, source: "从命令行") }
     }
 
     // MARK: 主菜单（只为了让输入框里的复制粘贴快捷键可用）
@@ -646,6 +735,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
             self?.store.rolloverIfNeeded()
             self?.planner.reload()
             self?.checkDue()
+            if self?.inboxWatch != nil { self?.collectInbox() }
         }
     }
 
@@ -702,13 +792,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
     // MARK: 界面自测用
 
     var isCollapsed: Bool { ui.collapsed }
+    var planWindowForTest: NSWindow? { planWindow }
+    var planSessionForTest: PlanSession? { planSession }
     func setCollapsedForTest(_ collapsed: Bool) { setCollapsed(collapsed) }
 
-    /// 像从菜单里点开一样，打开「每周小结」（"summary"）或「全局快捷键」（"hotkey"）窗口。
+    /// 像从菜单里点开一样，打开「每周小结」（"summary"）、「AI 安排」（"plan"）或「全局快捷键」（"hotkey"）窗口。
     func openWindowForTest(_ name: String) -> NSWindow? {
         if name == "summary" {
             openSummary(nil)
             return summaryWindow
+        }
+        if name == "plan" {
+            openPlanner(text: nil)
+            return planWindow
         }
         openHotKeySettings(nil)
         return hotKeyWindow
@@ -722,7 +818,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
         let corner: CGFloat = window == nil ? Layout.corner : 0
         (window?.contentView ?? panel.contentView)?.layoutSubtreeIfNeeded()
         let bounds = host.bounds
-        guard let rep = host.bitmapImageRepForCachingDisplay(in: bounds) else { exit(2) }
+        // 不管现在用的是什么屏幕，都按 Retina（2 倍）渲染，截图在高分屏上也清楚。
+        let scale: CGFloat = 2
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil,
+                                         pixelsWide: Int(bounds.width * scale), pixelsHigh: Int(bounds.height * scale),
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { exit(2) }
+        rep.size = bounds.size
         if let bitmap = rep.bitmapData {
             memset(bitmap, 0, rep.bytesPerRow * rep.pixelsHigh)
         }
