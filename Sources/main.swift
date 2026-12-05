@@ -97,6 +97,10 @@ if let i = arguments.firstIndex(of: "--snapshot"), arguments.indices.contains(i 
     }
     // --view plan：「AI 安排」窗口；--plan-demo 放一份示例结果。
     snapshot?.planDemo = arguments.contains("--plan-demo")
+    // --sub-compose <标题开头>：在那一条下面打开加子项的输入框；--no-sub：示例里不放子项。
+    if let c = arguments.firstIndex(of: "--sub-compose"), arguments.indices.contains(c + 1) {
+        snapshot?.subCompose = arguments[c + 1]
+    }
     WindowDragArea.debugTint = arguments.contains("--drag-tint")
     let directory = FileManager.default.temporaryDirectory
         .appendingPathComponent("FloatTodo-snapshot-\(UUID().uuidString)", isDirectory: true)
@@ -142,6 +146,22 @@ if let i = arguments.firstIndex(of: "--snapshot"), arguments.indices.contains(i 
                 }
                 store.add("准备下周的课 @明天")
             }
+        }
+        if !arguments.contains("--no-sub") && !arguments.contains("--no-tags") {
+            // 子项示例：跑 Western 分成几步（上样下面再分一层），审稿意见按审稿人分开、先收起来。
+            let western = id("跑 Western")
+            store.addSubItem("配胶", under: western)
+            if let load = store.addSubItem("上样", under: western) {
+                store.addSubItem("样品 1–6", under: load.id)
+                store.addSubItem("Marker", under: load.id)
+            }
+            store.addSubItem("转膜、封闭", under: western)
+            if let first = store.subChildren(of: western).first { store.toggleSub(first.id) }
+            let review = id("回复审稿")
+            if let one = store.addSubItem("Reviewer 1", under: review) { store.toggleSub(one.id) }
+            store.addSubItem("Reviewer 2", under: review)
+            store.addSubItem("Reviewer 3", under: review)
+            store.setFolded(review, true)
         }
         store.setDaily(id("整理"), true)
         store.setDaily(id("读一篇"), true)

@@ -186,7 +186,7 @@ final class PlanSession: ObservableObject {
 
 extension PlanSession {
     /// 截图用的示例。
-    static let demoText = "明天上午跑 Western，下午两点到四点组会；周五前把第二轮审稿意见回了；抗体快用完了，记得订；每天整理实验记录。"
+    static let demoText = "明天上午跑 Western，下午两点到四点组会；周五前把第二轮审稿意见回了；实验用品快用完了，记得订抗体（β-actin 和 HRP 二抗）、枪头；每天整理实验记录。"
 
     static func demoResult(now: Date, calendar: Calendar = DueDate.calendar) -> PlanEnvelope {
         func day(_ offset: Int) -> String {
@@ -201,9 +201,11 @@ extension PlanSession {
             PlannedTask(title: "组会", category: nil, kind: "plan", date: day(1), start: "14:00", end: "16:00"),
             PlannedTask(title: "回复第二轮审稿意见", category: "文章", urgent: true, kind: "deadline",
                         date: day(toFriday == 0 ? 7 : toFriday)),
-            PlannedTask(title: "订抗体", category: "实验", kind: "todo"),
+            PlannedTask(title: "订实验用品", category: "实验", kind: "todo",
+                        children: [PlannedStep(title: "抗体", children: [PlannedStep(title: "β-actin"), PlannedStep(title: "HRP 二抗")]),
+                                   PlannedStep(title: "枪头")]),
             PlannedTask(title: "整理实验记录", category: "实验", kind: "todo", daily: true),
-        ], note: "明天上午留给 Western，下午是组会；审稿意见按截止日期放着，一直显示；订抗体不定时间，记得这两天下单。")
+        ], note: "明天上午留给 Western，下午是组会；审稿意见按截止日期放着，一直显示；订实验用品不定时间，记得这两天下单。")
     }
 }
 
@@ -431,7 +433,12 @@ struct PlanView: View {
     }
 }
 
-/// 预览里的一条：勾选、可以改的标题、类型、时间、紧急。
+/// 子项摊成一行一行（带缩进几层）。
+private func stepLines(_ list: [PlannedStep], depth: Int) -> [(title: String, depth: Int)] {
+    list.flatMap { [($0.title, depth)] + stepLines($0.children ?? [], depth: depth + 1) }
+}
+
+/// 预览里的一条：勾选、可以改的标题、类型、时间、紧急，下面列出子项。
 struct PlanDraftRow: View {
     @Binding var draft: PlanDraft
     let store: TodoStore
@@ -473,6 +480,14 @@ struct PlanDraftRow: View {
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(Color.accentColor)
                     }
+                }
+                // 子项：加进去以后在浮窗里还能改。
+                ForEach(Array(stepLines(draft.task.children ?? [], depth: 0).enumerated()), id: \.offset) { _, line in
+                    Text("◦ " + line.title)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .padding(.leading, CGFloat(line.depth) * 14)
                 }
             }
             .opacity(draft.include ? 1 : 0.45)

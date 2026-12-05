@@ -1,0 +1,101 @@
+/* 两个窗口共用的颜色、字体（跟着 Windows 的深色 / 浅色模式变）。 */
+:root {
+  color-scheme: light dark;
+  --bg: #f3f3f3;
+  --bg-raised: #ffffff;
+  --text: #1c1c1e;
+  --text-2: #6e6e73;
+  --text-3: #a1a1a6;
+  --hover: rgba(0, 0, 0, 0.05);
+  --press: rgba(0, 0, 0, 0.09);
+  --fill: rgba(0, 0, 0, 0.055);
+  --line: rgba(0, 0, 0, 0.1);
+  --accent: #0a7aff;
+  --red: #ff3b30;
+  --orange: #f28a00;
+  --green: #28a745;
+  --c-green: #34c759; --c-blue: #0a84ff; --c-orange: #ff9500; --c-purple: #af52de; --c-pink: #ff2d55;
+  --c-teal: #30b0c7; --c-yellow: #e6b800; --c-indigo: #5856d6; --c-brown: #a2845e; --c-gray: #8e8e93;
+  --font: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #202020;
+    --bg-raised: #2c2c2e;
+    --text: #f2f2f7;
+    --text-2: #a1a1a8;
+    --text-3: #6c6c72;
+    --hover: rgba(255, 255, 255, 0.07);
+    --press: rgba(255, 255, 255, 0.12);
+    --fill: rgba(255, 255, 255, 0.08);
+    --line: rgba(255, 255, 255, 0.12);
+    --accent: #3d9bff;
+    --red: #ff453a;
+    --orange: #ff9f0a;
+    --green: #32d74b;
+    --c-green: #30d158; --c-blue: #0a84ff; --c-orange: #ff9f0a; --c-purple: #bf5af2; --c-pink: #ff375f;
+    --c-teal: #40c8e0; --c-yellow: #ffd60a; --c-indigo: #5e5ce6; --c-brown: #ac8e68; --c-gray: #98989d;
+  }
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.4 var(--font);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  overflow: hidden;
+}
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: default;
+}
+input, textarea, select { font: inherit; color: inherit; }
+svg { display: block; width: 100%; height: 100%; }
+.icon { display: inline-flex; width: 14px; height: 14px; flex: none; }
+[hidden] { display: none !important; }
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 6px;
+  background: var(--fill);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.btn:hover { background: var(--press); }
+.btn:disabled { opacity: 0.45; }
+.btn.primary { background: var(--accent); color: #fff; }
+.btn.primary:hover { filter: brightness(1.08); }
+.btn.primary:disabled { filter: none; }
+.link { color: var(--accent); font-size: 12px; }
+.link:hover { text-decoration: underline; }
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: color-mix(in srgb, var(--c) 24%, transparent);
+  color: color-mix(in srgb, var(--c) 62%, var(--text));
+}
+.state-overdue { color: var(--red); }
+.state-today { color: var(--orange); }
+.state-now { color: var(--green); }
+.state-upcoming, .state-none { color: var(--text-2); }
+
+::-webkit-scrollbar { width: 8px; }
+::-webkit-scrollbar-thumb { background: var(--line); border-radius: 4px; border: 2px solid var(--bg); }
+::-webkit-scrollbar-thumb:hover { background: var(--text-3); }

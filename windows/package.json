@@ -1,0 +1,11 @@
+{
+  "name": "floattodo",
+  "productName": "浮窗待办",
+  "version": "1.3.0",
+  "description": "一直浮在屏幕上的待办清单（Windows 版）",
+  "main": "src/main.js",
+  "private": true,
+  "scripts": {
+    "test": "ELECTRON_RUN_AS_NODE=1 electron test/run.js"
+  }
+}

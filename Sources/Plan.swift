@@ -3,7 +3,8 @@ import Foundation
 /// 一条整理好的待办：AI 安排出来的，或者别的程序（比如 Claude Code）通过命令行交过来的。
 /// 用 JSON 传，字段都是可以看懂的文字：
 ///   {"title": "组会", "category": "组会", "urgent": false, "kind": "plan",
-///    "date": "2026-12-04", "start": "14:00", "end": "16:00", "daily": false}
+///    "date": "2026-12-04", "start": "14:00", "end": "16:00", "daily": false,
+///    "children": ["准备幻灯片", {"title": "带数据", "children": ["Western 结果"]}]}
 struct PlannedTask: Codable, Equatable, Identifiable {
     /// 只在界面上区分每一条，不写进 JSON。
     var id = UUID()
@@ -20,13 +21,18 @@ struct PlannedTask: Codable, Equatable, Identifiable {
     /// "16:00"
     var end: String?
     var daily: Bool?
+    /// 子项（可以再有一层子项）。
+    var children: [PlannedStep]?
 
     enum CodingKeys: String, CodingKey {
-        case title, category, urgent, kind, date, start, end, daily
+        case title, category, urgent, kind, date, start, end, daily, children
     }
+    /// 别的程序可能写成 subtasks，也认。
+    private enum AliasKeys: String, CodingKey { case subtasks }
 
     init(title: String, category: String? = nil, urgent: Bool? = nil, kind: String? = nil,
-         date: String? = nil, start: String? = nil, end: String? = nil, daily: Bool? = nil) {
+         date: String? = nil, start: String? = nil, end: String? = nil, daily: Bool? = nil,
+         children: [PlannedStep]? = nil) {
         self.title = title
         self.category = category
         self.urgent = urgent
@@ -35,6 +41,7 @@ struct PlannedTask: Codable, Equatable, Identifiable {
         self.start = start
         self.end = end
         self.daily = daily
+        self.children = children
     }
 
     init(from decoder: Decoder) throws {
@@ -52,6 +59,23 @@ struct PlannedTask: Codable, Equatable, Identifiable {
         start = text(.start)
         end = text(.end)
         daily = (try? c.decodeIfPresent(Bool.self, forKey: .daily)) ?? nil
+        let aliases = try? decoder.container(keyedBy: AliasKeys.self)
+        children = ((try? c.decodeIfPresent([PlannedStep].self, forKey: .children)) ?? nil)
+            ?? ((try? aliases?.decodeIfPresent([PlannedStep].self, forKey: .subtasks)) ?? nil)
+        if children?.isEmpty == true { children = nil }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(title, forKey: .title)
+        try c.encodeIfPresent(category, forKey: .category)
+        try c.encodeIfPresent(urgent, forKey: .urgent)
+        try c.encodeIfPresent(kind, forKey: .kind)
+        try c.encodeIfPresent(date, forKey: .date)
+        try c.encodeIfPresent(start, forKey: .start)
+        try c.encodeIfPresent(end, forKey: .end)
+        try c.encodeIfPresent(daily, forKey: .daily)
+        if let children, !children.isEmpty { try c.encode(children, forKey: .children) }
     }
 
     /// 换算成清单里的时间。看不懂的日期、时间就当没写。
@@ -80,6 +104,54 @@ struct PlannedTask: Codable, Equatable, Identifiable {
         guard let due = value.due else { return "不定时间" }
         let label = due.label(now: now)
         return value.kind == .deadline ? "截止 " + label : label
+    }
+}
+
+/// 一条子项。JSON 里可以直接写一句话（"抗体"），也可以写成 {"title": "抗体", "children": [...], "done": true}。
+struct PlannedStep: Codable, Equatable {
+    var title: String
+    var done: Bool?
+    var children: [PlannedStep]?
+
+    init(title: String, done: Bool? = nil, children: [PlannedStep]? = nil) {
+        self.title = title
+        self.done = done
+        self.children = children
+    }
+
+    enum CodingKeys: String, CodingKey { case title, done, children }
+    private enum AliasKeys: String, CodingKey { case subtasks }
+
+    init(from decoder: Decoder) throws {
+        if let text = try? decoder.singleValueContainer().decode(String.self) {
+            self.init(title: text)
+            return
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let title = try c.decode(String.self, forKey: .title)
+        let done = (try? c.decodeIfPresent(Bool.self, forKey: .done)) ?? nil
+        let aliases = try? decoder.container(keyedBy: AliasKeys.self)
+        let children = ((try? c.decodeIfPresent([PlannedStep].self, forKey: .children)) ?? nil)
+            ?? ((try? aliases?.decodeIfPresent([PlannedStep].self, forKey: .subtasks)) ?? nil)
+        self.init(title: title, done: done, children: children?.isEmpty == true ? nil : children)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(title, forKey: .title)
+        if done == true { try c.encode(true, forKey: .done) }
+        if let children, !children.isEmpty { try c.encode(children, forKey: .children) }
+    }
+
+    /// 清单里的子项换成这种写法（list --json 用）。
+    init(_ node: SubItem) {
+        self.init(title: node.title, done: node.done ? true : nil,
+                  children: node.children.isEmpty ? nil : node.children.map(PlannedStep.init))
+    }
+
+    /// 「抗体、枪头」这样一共几条（算上下面的）。
+    static func count(_ list: [PlannedStep]?) -> Int {
+        (list ?? []).reduce(0) { $0 + 1 + count($1.children) }
     }
 }
 

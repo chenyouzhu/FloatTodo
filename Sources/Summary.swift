@@ -18,6 +18,8 @@ enum History {
         var day: String?
         var result: [HistoryEntry] = []
         for rawLine in text.split(whereSeparator: { $0.isNewline }) {
+            // 缩进的行是子项，只数最外面那一级。
+            if rawLine.first == " " || rawLine.first == "\t" { continue }
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.hasPrefix("## ") {
                 let value = line.dropFirst(3).trimmingCharacters(in: .whitespaces)

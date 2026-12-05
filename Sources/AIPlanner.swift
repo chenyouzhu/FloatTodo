@@ -211,6 +211,7 @@ enum AIPlanner {
     - date：YYYY-MM-DD。「今天」「明天」「周五」「下周一」都按下面给的「现在」换算成具体日期。kind 是 "todo" 时填 null。
     - start、end：24 小时制 HH:MM。用户说了几点就填 start；说了到几点或者多长时间就填 end；没说时间就都填 null。截止的事不填 end。
     - daily：每天都要做的事才是 true。
+    - children：这件事下面要一样一样做或准备的子项（比如「订实验用品」下面的「抗体」「枪头」），每个子项可以再分一层 children。只有用户提到了具体的几样、或者明确让你拆成步骤时才填；没有就填 []，不要为了拆而拆。子项只写简短的标题。
 
     安排时：
     - 用户让你帮忙排时间（比如「帮我排一下」「安排一下时间」）时，给每件事在合适的日子里排一个合理的时间段：一般在 9:00 到 18:00 之间，避开「已经排了时间的」那些，事和事之间留点空。用户没让你排、也没说时间的，就不要自己加时间。
@@ -226,6 +227,22 @@ enum AIPlanner {
         let category: [String: Any] = categories.isEmpty
             ? ["type": "null", "description": "没有类型，填 null"]
             : nullable(["type": "string", "enum": categories])
+        // 子项最多两层（连同待办本身三级）。
+        let leaf: [String: Any] = [
+            "type": "object",
+            "properties": ["title": ["type": "string"]] as [String: Any],
+            "required": ["title"],
+            "additionalProperties": false,
+        ]
+        let step: [String: Any] = [
+            "type": "object",
+            "properties": [
+                "title": ["type": "string"],
+                "children": ["type": "array", "items": leaf],
+            ] as [String: Any],
+            "required": ["title", "children"],
+            "additionalProperties": false,
+        ]
         let task: [String: Any] = [
             "type": "object",
             "properties": [
@@ -237,8 +254,9 @@ enum AIPlanner {
                 "start": nullable(["type": "string", "description": "HH:MM，24 小时制"]),
                 "end": nullable(["type": "string", "description": "HH:MM，24 小时制"]),
                 "daily": ["type": "boolean"],
+                "children": ["type": "array", "items": step, "description": "子项；没有就是空数组"],
             ] as [String: Any],
-            "required": ["title", "category", "urgent", "kind", "date", "start", "end", "daily"],
+            "required": ["title", "category", "urgent", "kind", "date", "start", "end", "daily", "children"],
             "additionalProperties": false,
         ]
         return [

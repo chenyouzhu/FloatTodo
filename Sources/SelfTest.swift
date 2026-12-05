@@ -168,6 +168,7 @@ enum SelfTest {
         AISelfTest.run(root: root, check: check)
         PlanSelfTest.run(root: root, check: check)
         SystemSelfTest.run(root: root, check: check)
+        SubItemSelfTest.run(root: root, check: check)
 
         print(failures == 0 ? "SELFTEST PASS" : "SELFTEST FAILED (\(failures))")
         return failures == 0

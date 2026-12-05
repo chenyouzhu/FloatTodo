@@ -130,8 +130,13 @@ enum PlanSelfTest {
         let item = ((s["properties"] as? [String: Any])?["tasks"] as? [String: Any])?["items"] as? [String: Any]
         let category = (item?["properties"] as? [String: Any])?["category"] as? [String: Any]
         let options = (category?["anyOf"] as? [[String: Any]])?.first?["enum"] as? [String]
-        check(options == ["实验"] && (item?["required"] as? [String])?.count == 8 && item?["additionalProperties"] as? Bool == false,
+        check(options == ["实验"] && (item?["required"] as? [String])?.count == 9 && item?["additionalProperties"] as? Bool == false,
               "格式：类型只能从已有的里选，每个字段都必填（可以是 null）")
+        let steps = ((item?["properties"] as? [String: Any])?["children"] as? [String: Any])?["items"] as? [String: Any]
+        let leaves = ((steps?["properties"] as? [String: Any])?["children"] as? [String: Any])?["items"] as? [String: Any]
+        check(steps?["required"] as? [String] == ["title", "children"] && steps?["additionalProperties"] as? Bool == false
+              && leaves?["required"] as? [String] == ["title"] && (leaves?["properties"] as? [String: Any])?["children"] == nil,
+              "格式：子项最多两层（连同待办三级），每层都写明必填字段")
         let none = AIPlanner.schema(categories: [])
         let noneItem = ((none["properties"] as? [String: Any])?["tasks"] as? [String: Any])?["items"] as? [String: Any]
         check(((noneItem?["properties"] as? [String: Any])?["category"] as? [String: Any])?["type"] as? String == "null",

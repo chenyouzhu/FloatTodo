@@ -28,6 +28,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
         var summaryOffset = 0
         /// 「AI 安排」窗口里放一份示例结果。
         var planDemo = false
+        /// 打开加子项的输入框：标题以这几个字开头的那条待办（或子项）下面。
+        var subCompose: String?
     }
 
     /// 「AI 安排」用的东西：Key 存在钥匙串的哪个名字下；调试时可以直接给一个 Key、把接口换成本机的模拟服务。
@@ -55,6 +57,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
     /// 启动时要不要登记全局快捷键（调试、自测时不登记，免得和正在用的那一份抢）。
     private let registerHotKey: Bool
     private let ui = UIState()
+    var uiForTest: UIState { ui }
     private let defaults: UserDefaults
     private(set) var panel: FloatingPanel!
     private var statusItem: NSStatusItem?
@@ -175,7 +178,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
         ui.hidePanel = { [weak self] in self?.panel.orderOut(nil) }
         ui.openDataFolder = { [weak self] in self?.openDataFolder(nil) }
         ui.quit = { NSApp.terminate(nil) }
-        ui.makeKey = { [weak self] in self?.panel.makeKey() }
+        // 截图时不接管键盘：用户可能正在别处打字。
+        ui.makeKey = snapshot != nil ? {} : { [weak self] in self?.panel.makeKey() }
         ui.releaseKey = { [weak self] in self?.endSummon() }
         ui.openSummary = { [weak self] in self?.openSummary(nil) }
         ui.openHotKeySettings = { [weak self] in self?.openHotKeySettings(nil) }
@@ -216,6 +220,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
             } else if let n = snapshot.dueEdit.flatMap({ Int($0) }), pending.indices.contains(n) {
                 if pending[n].due == nil { store.setDue(pending[n].id, DueDate(Date())) }
                 ui.dueEditing = .item(pending[n].id)
+            }
+            if let prefix = snapshot.subCompose {
+                func find(_ list: [SubItem]) -> UUID? {
+                    for node in list {
+                        if node.title.hasPrefix(prefix) { return node.id }
+                        if let hit = find(node.children) { return hit }
+                    }
+                    return nil
+                }
+                let target = store.items.first { $0.title.hasPrefix(prefix) }?.id
+                    ?? store.items.lazy.compactMap { find($0.children) }.first
+                if let target {
+                    ui.beginSubItem(under: target, store: store)
+                    ui.subDraft = "Marker"
+                }
             }
         }
 

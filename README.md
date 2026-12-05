@@ -22,6 +22,7 @@
   - **截止日期**：一直显示，倒数到期限（「截止 周五」）。
   - 上方的「日程」标签按天列出所有排了时间的事，包括以后的。写了几点的事到点时，浮窗边框会闪几下并响一声。
   - 输入时在开头或结尾写 `#类型名` 直接归类，写 `!!` 标为紧急，写 `@明天`、`@周四 14:00-16:00`、`@明天 下午2点到4点` 安排时间，写 `@周五前`、`@12-5截止` 定截止日期，例如 `跑胶 #实验 @明天 9-11点 !!`。
+  - **子项**：每条待办下面可以再分子项，子项下面还能再分一层（一共三级），比如「订实验用品」下面分「抗体」（再分「β-actin」「HRP 二抗」）、「枪头」。鼠标移到待办上点 ＋（或右键 →「添加子项」）开始输入：回车加一项接着输下一项，`Tab` 放到上一项下面，`⇧Tab` 回到上一级，`Esc` 结束。待办下面显示「做完几项 / 一共几项」，点一下可以收起；子项都勾完了，上一级自动勾上，直接勾待办等于把子项都勾上。子项右键可以上移下移、升一级降一级。
   - 每天重复的待办、拖动排序、点文字直接修改。
   - 每天零点自动整理：做完的写进 `history.md`，没做完的留到今天。
 - **AI 安排**：在输入栏写一段话，按 `⌘↩`（或点输入栏右边的 ✨），也可以从右上角 ⋯ →「AI 安排…」打开。比如「明天上午跑 Western，下午两点到四点组会；周五前把审稿意见回了；抗体快用完了记得订；每天整理实验记录」，AI 会拆成一条条待办，标好类型、紧急、是安排还是截止、几点到几点。加进清单之前你可以先看一遍、改标题、去掉不要的。见下面的「设置 AI 安排」。
@@ -109,7 +110,12 @@ floattodo list
 
 - `add` 后面可以写一条或几条文字（写法和浮窗输入栏一样），也可以给一段 JSON，或者从标准输入读。
 - JSON 里每条的字段：`title`；`kind` 是 `todo`（不定时间）、`plan`（安排在那天/那段时间）或 `deadline`（截止日期）；`date` 写 `2026-12-04`（也认「明天」「周五」）；`start`、`end` 写 `14:00`；`category` 写已有的类型名；`urgent`、`daily` 写 `true`。`floattodo help` 有完整说明。
-- `list --json` 用同样的格式输出清单，方便程序读。
+- 子项：JSON 里每条可以带 `children`，每一项写一句话，或者 `{"title": "抗体", "children": ["β-actin", "HRP 二抗"]}`。用文字写的话，往里缩进（空格或 Tab，前面可以带 `- `）的行是上一条的子项，再缩进一层是子项的子项：
+
+  ```bash
+  printf '订实验用品 #实验 @明天\n  - 抗体\n    - β-actin\n  - 枪头\n' | floattodo add
+  ```
+- `list --json` 用同样的格式输出清单（带上子项，做完的子项写 `"done": true`），方便程序读。
 - 加的待办先放进数据文件夹里的 `inbox/`，浮窗开着时马上加进清单，没开的话下次打开时加，不会和正在用的浮窗抢着写文件。
 
 所以在 Claude Code 里可以直接说「把这些事加到我的浮窗待办里」，它运行上面的命令就行。
@@ -136,6 +142,25 @@ floattodo list
 | `inbox/` | 命令行交过来、还没加进清单的待办（平时是空的） |
 
 换电脑时，在新电脑上装好应用，再把这个文件夹整个拷过去就行（AI 安排的 Key 在钥匙串里，要在新电脑上重新填一次）。卸载：退出应用，删掉「应用程序」里的「浮窗待办」和上面这个文件夹。
+
+## Windows 版（试用）
+
+`windows/` 里是给 Windows 用户试用的版本：同样的清单规则和文件格式（`todos.json` 两边通用），界面用 Electron（HTML + JavaScript）重写。有浮窗、子项（三级）、托盘图标、全局快捷键 Ctrl+Alt+T、到点提醒、「AI 安排」（Claude / GPT / 兼容接口，Key 用 Windows 自带的加密存在本机）、命令行 `floattodo` 和 inbox，以及和 Mac 版一样的「AI 对话」（Claude Code、Codex、Antigravity）和「资源监控」（本机 + `servers.json` 里的服务器，用 Windows 自带的 OpenSSH）。暂时没有每周小结；TimePlanner 日程只有 Mac 版有。
+
+在 Mac 上打包（不用 Windows，也不用装 Node）：
+
+```bash
+cd windows
+./tools/build-win.sh   # 需要先把官方的 electron-v45.6.1-win32-x64.zip 放进 windows/.cache/
+```
+
+生成 `windows/dist/FloatTodo-<版本>-Windows-x64.zip`：解压后双击 `install.cmd` 安装（装到 `%LOCALAPPDATA%\Programs\FloatTodo`，清单数据在 `%APPDATA%\FloatTodo`）。压缩包里的 `README.md` 是给使用的人看的，`CLAUDE.md` 是给他们电脑上的 Claude Code 看的（怎么用命令行加待办、读清单）。
+
+开发和测试（用 Mac 版的 Electron 跑同一份代码，只用临时数据）：
+
+- `ELECTRON_RUN_AS_NODE=1 <Electron> windows/test/run.js`：时间解析、清单、inbox、AI 请求、命令行、资源监控、AI 对话的自检（服务器用 `windows/test/fake-ssh.js` 冒充 ssh）
+- `<Electron> windows --uitest`：在看不见的窗口里模拟打字、点击、拖动，连「AI 安排」「AI 对话」「资源监控」一起测（AI 用本机临时起的假服务，AI 对话用临时文件夹里的假记录，服务器用 fake-ssh）
+- `<Electron> windows --snapshot <png> --demo [--ai-demo] [--sys-demo] [--sys-expand] [--dark] [--view plan|edit]`：把界面画成图片
 
 ## 开发
 

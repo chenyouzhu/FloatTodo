@@ -56,6 +56,14 @@ final class UIState: ObservableObject {
     /// 调试截图用：让这一条显示鼠标移上去时的按钮。
     var debugHover: UUID?
 
+    // 子项
+    /// 正在给哪一条（待办或子项）加子项。
+    @Published var subComposer: SubComposerTarget?
+    /// 正在输入的子项文字（按 Tab 换位置时带过去）。
+    @Published var subDraft = ""
+    /// 已完成的待办默认把子项收起来；点开看的记在这里。
+    @Published var openDone: Set<UUID> = []
+
     /// 输入栏上方的一句提示（比如「已安排到周五」），几秒后自己消失。
     @Published private(set) var notice: String?
     private var noticeToken = 0
@@ -161,6 +169,11 @@ struct ContentView: View {
             // 正在改到期时间的那一条被删掉或勾掉了，就把小卡片收起来。
             if case .item(let id) = ui.dueEditing, !items.contains(where: { $0.id == id && !$0.done }) {
                 ui.dueEditing = nil
+            }
+            // 正在加子项的那一条被删掉了，输入框也收起来。
+            if let target = ui.subComposer, store.level(of: target.parent) == nil {
+                ui.subComposer = nil
+                ui.subDraft = ""
             }
         }
         .onExitCommand { ui.releaseKey() }
@@ -363,10 +376,17 @@ struct ContentView: View {
         }
     }
 
+    /// 子项展开着没有：已完成的待办默认收起，点开过才显示。
+    private func expanded(_ item: TodoItem) -> Bool {
+        item.done ? ui.openDone.contains(item.id) : !item.folded
+    }
+
     @ViewBuilder
     private func row(_ item: TodoItem, showTag: Bool, grouped: Bool, sortable: Bool = true) -> some View {
-        RowView(item: item, category: store.category(item.category), showTag: showTag, grouped: grouped,
-                store: store, ui: ui, now: ui.now, dragging: $dragging, sortable: sortable)
+        let category = store.category(item.category)
+        RowView(item: item, category: category, showTag: showTag, grouped: grouped,
+                store: store, ui: ui, now: ui.now, dragging: $dragging, sortable: sortable, expanded: expanded(item))
+        SubItemList(item: item, tint: category?.tint, expanded: expanded(item), store: store, ui: ui)
         if ui.dueEditing == .item(item.id) {
             DueEditor(due: Binding(get: { store.items.first { $0.id == item.id }?.due },
                                    set: { store.setDue(item.id, $0) }),

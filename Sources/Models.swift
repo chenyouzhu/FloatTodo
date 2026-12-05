@@ -18,10 +18,14 @@ struct TodoItem: Identifiable, Codable, Equatable {
     var dueKind: DueKind
     var createdAt: Date
     var doneAt: Date?
+    /// 下面的子项（子项下面还可以再有一层，连同这一条最多三级）。
+    var children: [SubItem]
+    /// 把子项收起来，只显示「几/几」。
+    var folded: Bool
 
     init(id: UUID = UUID(), title: String, done: Bool = false, daily: Bool = false,
          category: String? = nil, urgent: Bool = false, due: DueDate? = nil, dueKind: DueKind = .plan,
-         createdAt: Date = Date(), doneAt: Date? = nil) {
+         createdAt: Date = Date(), doneAt: Date? = nil, children: [SubItem] = [], folded: Bool = false) {
         self.id = id
         self.title = title
         self.done = done
@@ -32,6 +36,12 @@ struct TodoItem: Identifiable, Codable, Equatable {
         self.dueKind = dueKind
         self.createdAt = createdAt
         self.doneAt = doneAt
+        self.children = children
+        self.folded = folded
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, done, daily, category, urgent, due, dueKind, createdAt, doneAt, children, folded
     }
 
     // 缺字段时用默认值，方便以后给文件加新字段或手动编辑。
@@ -50,7 +60,30 @@ struct TodoItem: Identifiable, Codable, Equatable {
             ?? (due == nil ? .plan : .deadline)
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         doneAt = try c.decodeIfPresent(Date.self, forKey: .doneAt)
+        // 子项写坏了就当没有，不让整个文件读不出来。
+        children = ((try? c.decodeIfPresent([SubItem].self, forKey: .children)) ?? nil) ?? []
+        folded = ((try? c.decodeIfPresent(Bool.self, forKey: .folded)) ?? nil) ?? false
     }
+
+    /// 没有子项的不写 children、没收起的不写 folded，文件和以前一样干净。
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(title, forKey: .title)
+        try c.encode(done, forKey: .done)
+        try c.encode(daily, forKey: .daily)
+        try c.encodeIfPresent(category, forKey: .category)
+        try c.encode(urgent, forKey: .urgent)
+        try c.encodeIfPresent(due, forKey: .due)
+        try c.encode(dueKind, forKey: .dueKind)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encodeIfPresent(doneAt, forKey: .doneAt)
+        if !children.isEmpty { try c.encode(children, forKey: .children) }
+        if folded { try c.encode(folded, forKey: .folded) }
+    }
+
+    /// 子项里最末一级的做完了几条、一共几条（「订实验用品 2/5」）。
+    var subProgress: (done: Int, total: Int) { SubTree.leafProgress(children) }
 
     /// 截止日期只有一个时刻，不带「到几点」。
     static func normalized(_ due: DueDate, kind: DueKind) -> DueDate {
@@ -81,6 +114,125 @@ struct TodoItem: Identifiable, Codable, Equatable {
     func isAgenda(_ now: Date, calendar: Calendar = DueDate.calendar) -> Bool {
         guard dueKind == .plan, let due else { return false }
         return due.dayOffset(from: now, calendar: calendar) <= 0
+    }
+}
+
+/// 待办下面的一条子项。子项下面还可以再有子项（连同待办本身最多三级，见 SubTree.maxLevel）。
+/// 有子项的那一级「做完没有」跟着子项走：子项都勾完了它就勾上；勾它等于把下面的都勾上。
+struct SubItem: Identifiable, Codable, Equatable {
+    var id: UUID
+    var title: String
+    var done: Bool
+    var children: [SubItem]
+    /// 把下面的子项收起来。
+    var folded: Bool
+
+    init(id: UUID = UUID(), title: String, done: Bool = false, children: [SubItem] = [], folded: Bool = false) {
+        self.id = id
+        self.title = title
+        self.done = done
+        self.children = children
+        self.folded = folded
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, done, children, folded
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
+        title = try c.decode(String.self, forKey: .title)
+        done = ((try? c.decodeIfPresent(Bool.self, forKey: .done)) ?? nil) ?? false
+        children = ((try? c.decodeIfPresent([SubItem].self, forKey: .children)) ?? nil) ?? []
+        folded = ((try? c.decodeIfPresent(Bool.self, forKey: .folded)) ?? nil) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(title, forKey: .title)
+        try c.encode(done, forKey: .done)
+        if !children.isEmpty { try c.encode(children, forKey: .children) }
+        if folded { try c.encode(folded, forKey: .folded) }
+    }
+}
+
+/// 子项这棵小树的操作。位置用「路径」表示：[2, 0] 是第 3 个子项下面的第 1 个。
+enum SubTree {
+    /// 待办本身算第 1 级，子项第 2 级，子项的子项第 3 级。
+    static let maxLevel = 3
+
+    static func path(of id: UUID, in list: [SubItem]) -> [Int]? {
+        for (i, node) in list.enumerated() {
+            if node.id == id { return [i] }
+            if let rest = path(of: id, in: node.children) { return [i] + rest }
+        }
+        return nil
+    }
+
+    static func node(at path: [Int], in list: [SubItem]) -> SubItem? {
+        guard let first = path.first, list.indices.contains(first) else { return nil }
+        return path.count == 1 ? list[first] : node(at: Array(path.dropFirst()), in: list[first].children)
+    }
+
+    /// 改某个子项下面的那一串（parent 是空路径时改最上面那一串）。
+    static func withList(_ list: inout [SubItem], parent: ArraySlice<Int>, _ body: (inout [SubItem]) -> Void) {
+        guard let first = parent.first else { return body(&list) }
+        guard list.indices.contains(first) else { return }
+        withList(&list[first].children, parent: parent.dropFirst(), body)
+    }
+
+    static func setAll(_ list: inout [SubItem], done: Bool) {
+        for i in list.indices {
+            list[i].done = done
+            setAll(&list[i].children, done: done)
+        }
+    }
+
+    /// 从下往上整理：有子项的那一级，子项都做完了才算做完。
+    static func settle(_ list: inout [SubItem]) {
+        for i in list.indices where !list[i].children.isEmpty {
+            settle(&list[i].children)
+            list[i].done = list[i].children.allSatisfy { $0.done }
+        }
+    }
+
+    /// 最末一级的子项做完了几条、一共几条。
+    static func leafProgress(_ list: [SubItem]) -> (done: Int, total: Int) {
+        list.reduce((0, 0)) { sum, node in
+            if node.children.isEmpty { return (sum.0 + (node.done ? 1 : 0), sum.1 + 1) }
+            let inner = leafProgress(node.children)
+            return (sum.0 + inner.done, sum.1 + inner.total)
+        }
+    }
+
+    /// 这一串最深有几层（空的是 0）。
+    static func height(_ list: [SubItem]) -> Int {
+        list.map { 1 + height($0.children) }.max() ?? 0
+    }
+
+    /// 整理好的子项（AI 或命令行给的）换成清单里的子项。超过三级的不丢，摊平放到第三级里。
+    static func make(_ steps: [PlannedStep], level: Int = 2) -> [SubItem] {
+        var result: [SubItem] = []
+        for step in steps {
+            let title = clean(step.title)
+            guard !title.isEmpty else { continue }
+            let children = step.children ?? []
+            if level >= maxLevel {
+                result.append(SubItem(title: title, done: step.done ?? false))
+                result += make(children, level: level)
+            } else {
+                result.append(SubItem(title: title, done: step.done ?? false, children: make(children, level: level + 1)))
+            }
+        }
+        settle(&result)
+        return result
+    }
+
+    /// 子项的标题：一行字，不读「#类型」「@时间」这些标记。
+    static func clean(_ raw: String) -> String {
+        raw.split(whereSeparator: \.isNewline).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -520,7 +672,7 @@ final class TodoStore: ObservableObject {
             }
             added.append(TodoItem(title: title, daily: task.daily ?? false, category: categoryID,
                                   urgent: task.urgent ?? false, due: resolved.due, dueKind: resolved.kind,
-                                  createdAt: now))
+                                  createdAt: now, children: SubTree.make(task.children ?? [])))
         }
         guard !added.isEmpty else { return [] }
         items.insert(contentsOf: added, at: firstDoneIndex)
@@ -533,8 +685,179 @@ final class TodoStore: ObservableObject {
         var item = items.remove(at: i)
         item.done.toggle()
         item.doneAt = item.done ? clock() : nil
+        // 勾上一条等于把它的子项都勾上；取消勾选时子项也都恢复成没做完。
+        SubTree.setAll(&item.children, done: item.done)
         // 刚完成的放到「已完成」最上面；取消完成的放回「未完成」最后。
         items.insert(item, at: firstDoneIndex)
+        save()
+    }
+
+    // MARK: 子项
+
+    /// 这一条（待办或子项）在第几级：待办是 1，子项是 2，子项的子项是 3。找不到是 nil。
+    func level(of id: UUID) -> Int? {
+        if index(of: id) != nil { return 1 }
+        return locate(id).map { $0.path.count + 1 }
+    }
+
+    /// 这一条下面还能不能加子项（第三级的不能再加）。
+    func canAddChild(to id: UUID) -> Bool {
+        guard let level = level(of: id) else { return false }
+        return level < SubTree.maxLevel
+    }
+
+    /// 一条待办或子项下面的子项。
+    func subChildren(of id: UUID) -> [SubItem] {
+        if let i = index(of: id) { return items[i].children }
+        return subItem(id)?.children ?? []
+    }
+
+    func subItem(_ id: UUID) -> SubItem? {
+        guard case let (i, path)? = locate(id) else { return nil }
+        return SubTree.node(at: path, in: items[i].children)
+    }
+
+    /// 子项的上一级（待办或子项）。
+    func parentID(of id: UUID) -> UUID? {
+        guard case let (i, path)? = locate(id) else { return nil }
+        if path.count == 1 { return items[i].id }
+        return SubTree.node(at: Array(path.dropLast()), in: items[i].children)?.id
+    }
+
+    /// 在一条待办或子项下面加一个子项，放在最后（或者 after 那一条的后面）。
+    @discardableResult
+    func addSubItem(_ rawTitle: String, under parent: UUID, after sibling: UUID? = nil) -> SubItem? {
+        let title = SubTree.clean(rawTitle)
+        guard !title.isEmpty, canAddChild(to: parent) else { return nil }
+        let node = SubItem(title: title)
+        if let i = index(of: parent) {
+            updateTree(i) { item in
+                item.folded = false
+                let at = sibling.flatMap { id in item.children.firstIndex { $0.id == id } }.map { $0 + 1 } ?? item.children.count
+                item.children.insert(node, at: at)
+            }
+        } else if case let (i, path)? = locate(parent) {
+            updateTree(i) { item in
+                SubTree.withList(&item.children, parent: path.dropLast()) { list in
+                    let j = path[path.count - 1]
+                    list[j].folded = false
+                    let at = sibling.flatMap { id in list[j].children.firstIndex { $0.id == id } }.map { $0 + 1 } ?? list[j].children.count
+                    list[j].children.insert(node, at: at)
+                }
+            }
+        }
+        return node
+    }
+
+    /// 勾上或取消一个子项。下面的子项跟着一起变；上面几级跟着重新算（都做完了就自动勾上）。
+    func toggleSub(_ id: UUID) {
+        guard case let (i, path)? = locate(id) else { return }
+        updateTree(i) { item in
+            SubTree.withList(&item.children, parent: path.dropLast()) { list in
+                let j = path[path.count - 1]
+                list[j].done.toggle()
+                SubTree.setAll(&list[j].children, done: list[j].done)
+            }
+        }
+    }
+
+    /// 改子项的标题；改成空白等于删除。
+    func renameSub(_ id: UUID, to rawTitle: String) {
+        let title = SubTree.clean(rawTitle)
+        guard !title.isEmpty else { return deleteSub(id) }
+        guard case let (i, path)? = locate(id), SubTree.node(at: path, in: items[i].children)?.title != title else { return }
+        updateTree(i) { item in
+            SubTree.withList(&item.children, parent: path.dropLast()) { list in list[path[path.count - 1]].title = title }
+        }
+    }
+
+    func deleteSub(_ id: UUID) {
+        guard case let (i, path)? = locate(id) else { return }
+        updateTree(i) { item in
+            SubTree.withList(&item.children, parent: path.dropLast()) { list in _ = list.remove(at: path[path.count - 1]) }
+        }
+    }
+
+    /// 在同一级里上移（-1）或下移（+1）。
+    func moveSub(_ id: UUID, by offset: Int) {
+        guard case let (i, path)? = locate(id) else { return }
+        let j = path[path.count - 1]
+        let siblings = path.count == 1 ? items[i].children
+            : (SubTree.node(at: Array(path.dropLast()), in: items[i].children)?.children ?? [])
+        guard siblings.indices.contains(j + offset) else { return }
+        updateTree(i) { item in
+            SubTree.withList(&item.children, parent: path.dropLast()) { list in list.swapAt(j, j + offset) }
+        }
+    }
+
+    /// 降一级：变成上面那一条（同一级的）的子项，放在它的子项最后。放不下（会超过三级）就不动。
+    @discardableResult
+    func indentSub(_ id: UUID) -> Bool {
+        guard case let (i, path)? = locate(id), let j = path.last, j > 0,
+              let node = SubTree.node(at: path, in: items[i].children),
+              path.count + 2 + SubTree.height(node.children) <= SubTree.maxLevel else { return false }
+        updateTree(i) { item in
+            SubTree.withList(&item.children, parent: path.dropLast()) { list in
+                let moved = list.remove(at: j)
+                list[j - 1].folded = false
+                list[j - 1].children.append(moved)
+            }
+        }
+        return true
+    }
+
+    /// 升一级：从上一级的子项里拿出来，放在上一级的后面（已经是第二级的不动）。
+    @discardableResult
+    func outdentSub(_ id: UUID) -> Bool {
+        guard case let (i, path)? = locate(id), path.count >= 2 else { return false }
+        updateTree(i) { item in
+            var moved: SubItem?
+            SubTree.withList(&item.children, parent: path.dropLast()) { list in moved = list.remove(at: path[path.count - 1]) }
+            guard let moved else { return }
+            SubTree.withList(&item.children, parent: path.dropLast(2)) { list in
+                list.insert(moved, at: path[path.count - 2] + 1)
+            }
+        }
+        return true
+    }
+
+    /// 收起或展开一条待办（或子项）下面的子项。
+    func setFolded(_ id: UUID, _ folded: Bool) {
+        if let i = index(of: id) {
+            guard items[i].folded != folded else { return }
+            items[i].folded = folded
+            save()
+        } else if case let (i, path)? = locate(id) {
+            guard SubTree.node(at: path, in: items[i].children)?.folded != folded else { return }
+            var item = items[i]
+            SubTree.withList(&item.children, parent: path.dropLast()) { list in list[path[path.count - 1]].folded = folded }
+            items[i] = item
+            save()
+        }
+    }
+
+    /// 子项在哪一条待办下面、路径是什么。
+    private func locate(_ id: UUID) -> (item: Int, path: [Int])? {
+        for (i, item) in items.enumerated() {
+            if let path = SubTree.path(of: id, in: item.children) { return (i, path) }
+        }
+        return nil
+    }
+
+    /// 改第 i 条的子项，然后重新算「做完没有」：子项都做完了这一条就自动勾上，有没做完的就恢复成没做完。
+    private func updateTree(_ i: Int, _ body: (inout TodoItem) -> Void) {
+        var item = items[i]
+        body(&item)
+        SubTree.settle(&item.children)
+        let done = item.children.isEmpty ? item.done : item.children.allSatisfy { $0.done }
+        if done != item.done {
+            item.done = done
+            item.doneAt = done ? clock() : nil
+            items.remove(at: i)
+            items.insert(item, at: firstDoneIndex)
+        } else {
+            items[i] = item
+        }
         save()
     }
 
@@ -723,6 +1046,7 @@ final class TodoStore: ObservableObject {
                 if item.daily {
                     item.done = false
                     item.doneAt = nil
+                    SubTree.setAll(&item.children, done: false)
                     // 每天重复的待办如果定了到期时间，跟着挪到今天（几点不变）。
                     if let due = item.due { item.due = due.moved(toDayOf: clock()) }
                     kept.append(item)
@@ -839,6 +1163,15 @@ final class TodoStore: ObservableObject {
                 // 未分类、标题本身以「[」开头的，前面加一个反斜杠，免得读回来时被当成类型。
                 if tag.isEmpty && line.hasPrefix("[") { line = "\\" + line }
                 text += "- [x] \(tag)\(line)\(item.daily ? "（每天）" : "")\n"
+                // 子项缩进写在下面（每周小结只数最外面那一级）。
+                func write(_ list: [SubItem], depth: Int) {
+                    for node in list {
+                        text += String(repeating: "  ", count: depth) + "- [\(node.done ? "x" : " ")] "
+                            + node.title.replacingOccurrences(of: "\n", with: " ") + "\n"
+                        write(node.children, depth: depth + 1)
+                    }
+                }
+                write(item.children, depth: 1)
             }
             try text.write(to: historyURL, atomically: true, encoding: .utf8)
         } catch {

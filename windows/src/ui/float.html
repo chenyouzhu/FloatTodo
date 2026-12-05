@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:">
+<title>浮窗待办</title>
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="float.css">
+</head>
+<body>
+<div id="app">
+  <header id="header">
+    <div id="heading">
+      <span id="date"></span>
+      <span id="collapsed-title"></span>
+    </div>
+    <div id="tools">
+      <span id="ai-badge" class="ai-badge"></span>
+      <span id="overdue" title="已过期"></span>
+      <span id="progress-text"></span>
+      <button id="collapse" class="tool" title="收起"></button>
+      <button id="more" class="tool" title="更多"></button>
+    </div>
+  </header>
+  <div id="progress"><div id="progress-bar"></div></div>
+  <main id="scroll">
+    <div id="monitors"></div>
+    <div id="mine-label" hidden></div>
+    <div id="chips"></div>
+    <div id="manager" hidden></div>
+    <div id="list"></div>
+  </main>
+  <div id="notice" hidden></div>
+  <div id="new-card"></div>
+  <div id="pending"></div>
+  <footer id="input-bar">
+    <button id="in-tag" class="in-btn" title="类型"></button>
+    <textarea id="input" rows="1" placeholder="添加待办，回车确认" spellcheck="false"></textarea>
+    <button id="in-ai" class="in-btn" title="AI 安排（Ctrl+Enter）"></button>
+    <button id="in-due" class="in-btn" title="时间"></button>
+    <button id="in-flag" class="in-btn" title="紧急"></button>
+  </footer>
+  <div id="flash"></div>
+</div>
+<script src="icons.js"></script>
+<script src="float.js"></script>
+</body>
+</html>

@@ -37,18 +37,26 @@ enum CommandLineTool {
     用法：
       FloatTodo add '<JSON>'          加一批整理好的待办（格式见下）
       FloatTodo add "文字" ["文字"…]   一条一条加，写法和浮窗输入栏一样：#类型 !! @明天 14:00-16:00 @周五前
-      FloatTodo add                   从标准输入读（JSON，或每行一条文字）
+      FloatTodo add                   从标准输入读（JSON，或每行一条文字；往里缩进的行是上一条的子项）
       FloatTodo list [--json]         看清单（--json 给程序读）
 
     JSON 格式（可以是 {"tasks":[…]}、一个数组，或者单独一条）：
       {"tasks": [
         {"title": "组会", "kind": "plan", "date": "2026-12-04", "start": "14:00", "end": "16:00"},
         {"title": "回复审稿意见", "kind": "deadline", "date": "2026-12-05", "category": "文章", "urgent": true},
-        {"title": "订抗体", "kind": "todo", "category": "实验"},
+        {"title": "订实验用品", "kind": "todo", "category": "实验",
+         "children": [{"title": "抗体", "children": ["β-actin", "HRP 二抗"]}, "枪头", "离心管"]},
         {"title": "整理实验记录", "kind": "todo", "daily": true}
       ]}
       kind：todo 不定时间，一直显示；plan 安排在那天（那段时间）做，到那天才出现；deadline 截止日期，一直显示。
       date 写 yyyy-MM-dd（也认「明天」「周五」）；start / end 写 HH:mm；category 写已有的类型名。
+      children 是子项：一句话，或者 {"title": …, "children": […]}；连同待办本身最多三级，再深的放到第三级。
+
+    文字的写法里，往里缩进（空格或 Tab，前面可以带「- 」）的行是上一条的子项，再缩进一层是子项的子项：
+      订实验用品 #实验 @明天
+        - 抗体
+          - β-actin
+        - 枪头
 
     加的待办先放进数据文件夹的 inbox，浮窗开着时马上出现，没开的话下次打开时加进去。
     选项：--data-dir <文件夹> 用另一份数据（调试用）。
@@ -82,11 +90,7 @@ enum CommandLineTool {
                     return 2
                 }
             } else {
-                for line in clean.split(whereSeparator: \.isNewline) {
-                    let parsed = QuickEntry.parse(String(line), categories: categories)
-                    guard !parsed.title.isEmpty else { continue }
-                    tasks.append(PlannedTask(quick: parsed, categories: categories))
-                }
+                tasks += parseText(input, categories: categories)
             }
         }
         tasks = tasks.filter { !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -108,6 +112,7 @@ enum CommandLineTool {
             if task.urgent == true { line += " !!" }
             if task.daily == true { line += " 每天" }
             print(line)
+            printSteps(SubTree.make(task.children ?? []), depth: 2)
         }
         if directory.standardizedFileURL != TodoStore.defaultDirectory.standardizedFileURL {
             print("放在 \(PlanInbox.folder(in: directory).path)，用这个数据文件夹的浮窗打开时会加进去。")
@@ -115,6 +120,62 @@ enum CommandLineTool {
             print(isAppRunning ? "浮窗开着，马上就会出现。" : "浮窗没开，下次打开时加进去。")
         }
         return 0
+    }
+
+    /// 一行一条的文字。往里缩进的行是上一条的子项（缩进得更多是子项的子项）；行首的「- 」「* 」「• 」可写可不写。
+    static func parseText(_ text: String, categories: [TodoCategory], now: Date = Date()) -> [PlannedTask] {
+        var tasks: [PlannedTask] = []
+        // 当前这条待办下面的子项：每一行的缩进和文字，最后再拼成树。
+        var steps: [(indent: Int, title: String)] = []
+        func flush() {
+            guard !tasks.isEmpty, !steps.isEmpty else { return }
+            tasks[tasks.count - 1].children = tree(steps[...])
+            steps = []
+        }
+        for raw in text.split(whereSeparator: \.isNewline) {
+            var indent = 0
+            var body = Substring(raw)
+            while let c = body.first, c == " " || c == "\t" || c == "\u{3000}" {
+                indent += c == "\t" ? 4 : (c == "\u{3000}" ? 2 : 1)
+                body = body.dropFirst()
+            }
+            for bullet in ["- ", "* ", "• ", "· ", "+ "] where body.hasPrefix(bullet) {
+                body = body.dropFirst(bullet.count)
+                break
+            }
+            let line = body.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            if indent > 0 && !tasks.isEmpty {
+                steps.append((indent, line))
+                continue
+            }
+            flush()
+            let parsed = QuickEntry.parse(line, categories: categories, now: now)
+            guard !parsed.title.isEmpty else { continue }
+            tasks.append(PlannedTask(quick: parsed, categories: categories))
+        }
+        flush()
+        return tasks
+    }
+
+    /// 按缩进把几行拼成子项：比第一行缩进得多的，算前一行的子项。
+    private static func tree(_ lines: ArraySlice<(indent: Int, title: String)>) -> [PlannedStep] {
+        var result: [PlannedStep] = []
+        var rest = lines
+        while let first = rest.first {
+            rest = rest.dropFirst()
+            let inner = rest.prefix { $0.indent > first.indent }
+            rest = rest.dropFirst(inner.count)
+            result.append(PlannedStep(title: first.title, children: inner.isEmpty ? nil : tree(inner)))
+        }
+        return result
+    }
+
+    private static func printSteps(_ list: [SubItem], depth: Int) {
+        for node in list {
+            print(String(repeating: "  ", count: depth) + (node.done ? "☑ " : "☐ ") + node.title)
+            printSteps(node.children, depth: depth + 1)
+        }
     }
 
     private static var isAppRunning: Bool {
@@ -169,18 +230,25 @@ enum CommandLineTool {
             if item.daily { text += " 每天" }
             return text
         }
+        func show(_ item: TodoItem) {
+            var text = line(item)
+            let progress = item.subProgress
+            if progress.total > 0 { text += "  （子项 \(progress.done)/\(progress.total)）" }
+            print(text)
+            printSteps(item.children, depth: 3)
+        }
         if open.isEmpty { print("清单是空的。") }
         if !agenda.isEmpty {
             print("今天的安排（\(agenda.count)）")
-            agenda.forEach { print(line($0)) }
+            agenda.forEach(show)
         }
         if !regular.isEmpty {
             print("待办（\(regular.count)）")
-            regular.forEach { print(line($0)) }
+            regular.forEach(show)
         }
         if !later.isEmpty {
             print("以后的安排（\(later.count)）")
-            later.forEach { print(line($0)) }
+            later.forEach(show)
         }
         let done = items.count - open.count
         if done > 0 { print("已完成 \(done) 条") }
@@ -204,7 +272,8 @@ extension PlannedTask {
     /// 清单里的一条，换成同样的写法（list --json 用）。
     init(item: TodoItem, categoryName: String?) {
         self.init(title: item.title, category: categoryName, urgent: item.urgent ? true : nil,
-                  daily: item.daily ? true : nil)
+                  daily: item.daily ? true : nil,
+                  children: item.children.isEmpty ? nil : item.children.map(PlannedStep.init))
         guard let due = item.due else {
             kind = "todo"
             return

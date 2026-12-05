@@ -168,6 +168,78 @@ final class UITest {
             self.panel.orderFrontRegardless()
             self.controller.setCollapsedForTest(false)
         }
+        // 子项：在一条待办下面加子项，回车接着加，Tab 放到上一项下面，⇧Tab 回到上一级，Esc 结束。
+        let ui = controller.uiForTest
+        var subParent: UUID?
+        func subTree(_ list: [SubItem]) -> String {
+            list.map { $0.title + ($0.children.isEmpty ? "" : "(" + subTree($0.children) + ")") }.joined(separator: ",")
+        }
+        func subNow() -> String { subParent.map { subTree(self.store.subChildren(of: $0)) } ?? "-" }
+        step("给一条待办加子项") {
+            self.check(self.panel.isVisible && !self.controller.isCollapsed && !self.panel.isKeyWindow, "浮窗展开着，不占键盘")
+            subParent = self.store.items.first { $0.title == "p1" }?.id
+            guard let parent = subParent else { return self.check(false, "找到 p1") }
+            ui.beginSubItem(under: parent, store: self.store)
+        }
+        step("输入第一个子项") {
+            self.check(self.panel.isKeyWindow && self.panel.firstResponder is NSTextView, "加子项的输入框拿到了光标")
+            self.type("s1")
+            self.key(36, "\r")
+        }
+        step("按 Tab") {
+            self.check(subNow() == "s1", "回车加上了子项：\(subNow())")
+            self.check(self.panel.firstResponder is NSTextView && ui.subComposer != nil, "加完光标还在输入框里，可以接着输入")
+            self.key(48, "\t")
+        }
+        step("缩进后输入两项") {
+            let s1 = self.store.subChildren(of: subParent ?? UUID()).first?.id
+            self.check(s1 != nil && ui.subComposer?.parent == s1 && self.panel.firstResponder is NSTextView,
+                       "按 Tab：输入框缩进到 s1 下面，光标还在")
+            self.type("t1")
+            self.key(36, "\r")
+            self.type("t2")
+            self.key(36, "\r")
+        }
+        step("按 ⇧Tab") {
+            self.check(subNow() == "s1(t1,t2)", "缩进后加的是 s1 的子项：\(subNow())")
+            self.key(48, "\u{19}", modifiers: .shift)
+        }
+        step("回到上一级再加一项") {
+            self.check(ui.subComposer?.parent == subParent && self.panel.firstResponder is NSTextView,
+                       "按 ⇧Tab：输入框回到上一级")
+            self.type("s2")
+            self.key(36, "\r")
+        }
+        step("再按 Tab，缩进到 s2 下面") {
+            self.check(subNow() == "s1(t1,t2),s2", "回到上一级后加在 s1 后面：\(subNow())")
+            self.key(48, "\u{19}", modifiers: .shift)
+            self.key(48, "\t")
+        }
+        step("加第三级") {
+            let s2 = self.store.subChildren(of: subParent ?? UUID()).last?.id
+            self.check(s2 != nil && ui.subComposer?.parent == s2, "已经在最上一级时 ⇧Tab 不动；Tab 缩进到 s2 下面")
+            self.type("u1")
+            self.key(36, "\r")
+            self.key(48, "\t")
+        }
+        step("按 Esc 结束") {
+            let s2 = self.store.subChildren(of: subParent ?? UUID()).last?.id
+            self.check(subNow() == "s1(t1,t2),s2(u1)" && ui.subComposer?.parent == s2 && self.panel.firstResponder is NSTextView,
+                       "第三级下面不能再缩进（连同待办最多三级）：\(subNow())")
+            self.key(53, "\u{1b}")
+        }
+        step("勾掉全部子项") {
+            self.check(ui.subComposer == nil && !self.panel.isKeyWindow, "按 Esc：输入框收起，键盘交还")
+            let parent = self.store.items.first { $0.id == subParent }
+            self.check(parent?.subProgress.total == 3 && parent?.done == false, "待办下面 3 个最末一级的子项，还没做完")
+            func leaves(_ list: [SubItem]) -> [UUID] { list.flatMap { $0.children.isEmpty ? [$0.id] : leaves($0.children) } }
+            for id in leaves(self.store.subChildren(of: subParent ?? UUID())) { self.store.toggleSub(id) }
+        }
+        step("恢复") {
+            let parent = self.store.items.first { $0.id == subParent }
+            self.check(parent?.done == true, "子项都勾完了，待办自动勾上")
+            if let parent { self.store.toggle(parent.id) }
+        }
         // AI 安排：在输入栏写一段话，按 ⌘↩ 交给「AI 安排」窗口。
         // 启动时给了 --ai-key 和 --ai-endpoint（本机的模拟服务）的话，接着测问 AI、加进清单；没给就只测窗口。
         var countBeforeAI = 0
@@ -274,6 +346,8 @@ final class UITest {
     }
 
     private var hold: (condition: () -> Bool, deadline: Date)?
+    private var pausedForUser = false
+    private let pauseDeadline = Date().addingTimeInterval(300)
 
     private func runNext() {
         if let hold {
@@ -289,6 +363,15 @@ final class UITest {
             print(failures == 0 ? "UITEST PASS" : "UITEST FAILED (\(failures))")
             exit(failures == 0 ? 0 : 1)
         }
+        // 用户正在打字（真的键盘，不是测试自己发的）：先停一停，免得把用户的字吞进来、测试结果也被打乱。
+        let sinceKey = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+        if sinceKey < 2, Date() < pauseDeadline {
+            if !pausedForUser { print("  --    用户在打字，等一下再继续") }
+            pausedForUser = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.runNext() }
+            return
+        }
+        pausedForUser = false
         let (name, body) = steps.removeFirst()
         print("· \(name)")
         body()

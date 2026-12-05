@@ -1,0 +1,5 @@
+#!/bin/sh
+# 浮窗待办的命令行（给 Git Bash 用；cmd / PowerShell 里用 floattodo.cmd）。
+# 用浮窗自带的 Node 运行 resources/app/src/cli.js。
+dir=$(cd "$(dirname "$0")" && pwd)
+ELECTRON_RUN_AS_NODE=1 exec "$dir/FloatTodo.exe" "$dir/resources/app/src/cli.js" "$@"

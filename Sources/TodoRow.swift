@@ -19,6 +19,8 @@ struct RowView: View {
     @Binding var dragging: UUID?
     /// 能不能手动排序（按时间排的「今天的安排」「日程」里不能）。
     var sortable = true
+    /// 子项展开着没有。
+    var expanded = true
 
     @State private var editing = false
     @State private var draft = ""
@@ -44,14 +46,12 @@ struct RowView: View {
 
             VStack(alignment: .leading, spacing: 1) {
                 titleView
-                if let due = item.due {
-                    Button { showDueMenu() } label: {
-                        DueLabel(due: due, kind: item.dueKind, now: now, done: item.done)
-                            .contentShape(Rectangle())
+                if item.due != nil || !item.children.isEmpty {
+                    // 时间和子项进度放一行；放不下就各占一行，时间不被挤成省略号。
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) { metaLine }
+                        VStack(alignment: .leading, spacing: 2) { metaLine }
                     }
-                    .buttonStyle(.plain)
-                    .disabled(item.done)
-                    .help(item.done ? "" : (item.dueKind == .deadline ? "截止日期，点击更改" : "安排的时间，点击更改"))
                 }
             }
             .padding(.top, 1)
@@ -99,6 +99,23 @@ struct RowView: View {
         }
         .onDrop(of: sortable ? [rowDragType] : [],
                 delegate: RowDropDelegate(target: item.id, store: store, grouped: grouped, dragging: $dragging))
+    }
+
+    @ViewBuilder
+    private var metaLine: some View {
+        if let due = item.due {
+            Button { showDueMenu() } label: {
+                DueLabel(due: due, kind: item.dueKind, now: now, done: item.done)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(item.done)
+            .help(item.done ? "" : (item.dueKind == .deadline ? "截止日期，点击更改" : "安排的时间，点击更改"))
+        }
+        if !item.children.isEmpty {
+            let progress = item.subProgress
+            SubProgressButton(done: progress.done, total: progress.total, expanded: expanded) { toggleExpanded() }
+        }
     }
 
     /// 勾选圆圈跟着类型的颜色走；未分类的保持原样。
@@ -177,6 +194,7 @@ struct RowView: View {
     private var actions: some View {
         HStack(spacing: 1) {
             if !item.done {
+                iconButton("plus", tint: nil, help: "添加子项") { ui.beginSubItem(under: item.id, store: store) }
                 iconButton(item.urgent ? "flag.fill" : "flag", tint: item.urgent ? TagStyle.urgent : nil,
                            help: item.urgent ? "取消紧急" : "标为紧急") {
                     withAnimation(.easeInOut(duration: 0.18)) { store.setUrgent(item.id, !item.urgent) }
@@ -226,6 +244,15 @@ struct RowView: View {
     @ViewBuilder
     private var menuItems: some View {
         if !item.done {
+            Button("添加子项") { ui.beginSubItem(under: item.id, store: store) }
+        }
+        if !item.children.isEmpty {
+            Button(expanded ? "收起子项" : "展开子项") { toggleExpanded() }
+        }
+        if !item.done || !item.children.isEmpty {
+            Divider()
+        }
+        if !item.done {
             Button(item.urgent ? "取消紧急" : "标为紧急") {
                 withAnimation { store.setUrgent(item.id, !item.urgent) }
             }
@@ -251,6 +278,16 @@ struct RowView: View {
             Divider()
         }
         Button("删除", role: .destructive) { withAnimation { store.delete(item.id) } }
+    }
+
+    private func toggleExpanded() {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            if item.done {
+                if ui.openDone.contains(item.id) { ui.openDone.remove(item.id) } else { ui.openDone.insert(item.id) }
+            } else {
+                store.setFolded(item.id, !item.folded)
+            }
+        }
     }
 
     private func showDueMenu() {

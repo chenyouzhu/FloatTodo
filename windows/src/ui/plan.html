@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:">
+<title>AI 安排</title>
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="plan.css">
+</head>
+<body>
+<div id="page">
+  <div id="top">
+    <textarea id="text" spellcheck="false"
+      placeholder="说说接下来要做的几件事，AI 会拆成一条条待办。比如：&#10;明天上午跑 Western，下午两点到四点组会；周五前把审稿意见回了；抗体快用完了，记得订；每天整理实验记录。"></textarea>
+    <div class="bar">
+      <label class="check"><input type="checkbox" id="context" checked>带上清单里已有的安排</label>
+      <span class="spacer"></span>
+      <button class="btn primary" id="run" title="Ctrl+Enter">让 AI 安排</button>
+    </div>
+  </div>
+  <div id="middle">
+    <div id="status" hidden><span class="spinner"></span><span id="status-text">正在安排…</span><button class="link" id="cancel">取消</button></div>
+    <div id="error" hidden></div>
+    <div id="done" hidden></div>
+    <div id="note" hidden></div>
+    <div id="drafts"></div>
+    <div id="result-bar" hidden>
+      <button class="btn" id="discard">去掉这些</button>
+      <span class="spacer"></span>
+      <button class="btn primary" id="apply">加进浮窗</button>
+    </div>
+    <div id="help">
+      <p>写法随意，一次可以说好几件事。AI 会分清楚：</p>
+      <ul>
+        <li><b>安排</b>：「明天下午两点到四点组会」——到那天才出现在浮窗里。</li>
+        <li><b>截止</b>：「周五前交稿」——一直显示，倒数到期限。</li>
+        <li><b>待办</b>：「记得订抗体」——不定时间，一直显示。</li>
+      </ul>
+      <p>加进浮窗之前可以先看一遍，把不要的勾掉。</p>
+    </div>
+  </div>
+  <footer id="footer">
+    <span class="icon" id="key-icon"></span>
+    <span id="summary"></span>
+    <span class="spacer"></span>
+    <button class="link" id="toggle-settings">设置…</button>
+  </footer>
+  <section id="settings" hidden>
+    <div class="head"><b>AI 设置</b><span class="spacer"></span><button class="link" id="close-settings">完成</button></div>
+    <div class="field">
+      <span class="label">服务</span>
+      <div class="segmented" id="providers"></div>
+    </div>
+    <div class="field">
+      <span class="label">模型</span>
+      <input id="model" spellcheck="false">
+    </div>
+    <div class="field">
+      <span class="label">接口地址</span>
+      <input id="base-url" spellcheck="false">
+    </div>
+    <div class="field">
+      <span class="label">API Key</span>
+      <input id="key" type="password" spellcheck="false" autocomplete="off">
+      <button class="btn" id="save-key">保存</button>
+      <button class="btn" id="remove-key" hidden>删掉</button>
+    </div>
+    <p class="hint" id="key-hint"></p>
+    <p class="hint" id="key-where"></p>
+  </section>
+</div>
+<script src="icons.js"></script>
+<script src="plan.js"></script>
+</body>
+</html>
