@@ -58,9 +58,9 @@ if ($Uninstall) {
     # 开机自动启动（浮窗菜单里打开的）
     Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'local.floattodo' -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
-    # 浏览器内核的缓存和加密存着的 API Key
+    # 浏览器内核的缓存、加密存着的 API Key 和同步密钥
     if (Test-Path -LiteralPath $cacheDir) { Remove-Item -LiteralPath $cacheDir -Recurse -Force -ErrorAction SilentlyContinue }
-    Say '程序已经删掉了（开始菜单、PATH、开机启动、缓存和存着的 API Key 也清掉了）。' 'Green'
+    Say '程序已经删掉了（开始菜单、PATH、开机启动、缓存、存着的 API Key 和同步密钥也清掉了）。' 'Green'
     if (Test-Path -LiteralPath $dataDir) {
         $answer = Read-Host "清单数据在 $dataDir 。也删掉吗？输入 y 删除，直接回车保留"
         if ($answer -eq 'y' -or $answer -eq 'Y') {

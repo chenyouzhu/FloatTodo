@@ -464,8 +464,29 @@ function foldHeader(which, title, folded, trailing = '') {
     + `${icon(folded ? 'chevronRight' : 'chevronDown')}<span class="t">${esc(title)}</span></button><span class="spacer"></span>${trailing}</div>`;
 }
 
+/** 这一栏顶上的用量：每个工具一行。 */
+function usageHTML(usage) {
+  const lines = usage.lines.map((l) => {
+    let body;
+    if (l.gauges) {
+      body = '<span class="u-gauges">' + l.gauges.map((g) => {
+        if (!g) return '<span class="gauge"></span>';
+        const width = `max(3px, ${Math.min(100, Math.max(0, g.fraction * 100)).toFixed(1)}%)`;
+        return `<span class="gauge"><span class="g-text"><span class="g-label">${esc(g.label)}</span>${esc(g.text)}</span>`
+          + `<span class="g-bar"><span class="g-fill lvl-${g.level}" style="width:${width}"></span></span>`
+          + `<span class="g-reset">${esc(g.reset)}</span></span>`;
+      }).join('') + '</span>';
+    } else {
+      body = `<span class="u-text${l.warn ? ' c-orange' : ''}">${esc(l.text)}</span>`;
+    }
+    return `<div class="u-line" data-usage="${esc(l.tool)}" title="${esc(l.tip)}"><span class="u-tool tool-${esc(l.tool)}">${esc(l.name)}</span>${body}</div>`;
+  });
+  return `<div class="ai-usage">${lines.join('')}</div>`;
+}
+
 function aiHTML(ai) {
   let html = foldHeader('ai', ai.title, ai.folded, ai.ack ? '<button class="fold-act" data-ai-ack title="把提醒都标为已看">知道了</button>' : '');
+  if (ai.usage) html += usageHTML(ai.usage);
   if (ai.empty) html += `<div class="mon-empty">${esc(ai.empty)}</div>`;
   for (const r of ai.rows) {
     const cls = ['ai-row', r.alert ? `alert bg-${r.stateColor}` : '', r.quiet ? 'quiet' : ''].join(' ');

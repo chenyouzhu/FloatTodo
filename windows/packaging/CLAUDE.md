@@ -1,4 +1,4 @@
-# 浮窗待办（Windows 版 1.4.0）· 给 Claude Code 的说明
+# 浮窗待办（Windows 版 1.5.0）· 给 Claude Code 的说明
 
 这台电脑的主人在试用「浮窗待办」：一个一直浮在屏幕右上角的待办清单，上面还有「AI 对话」（Claude Code、Codex、Antigravity 的对话进度）和「资源监控」（本机和服务器的 CPU、GPU / 显卡、内存、磁盘；点哪个数能看是哪些程序或哪些用户在用）两栏。这份说明告诉你（Claude Code）怎么帮用户往浮窗里加待办、读清单、设置服务器监控、排查问题。用户跟你说「帮我记一下」「把这几件事加到浮窗里」「我明天有什么安排」时，按这里的做法来。
 
@@ -151,8 +151,9 @@ floattodo list --json   # 给程序读
 ## 五、你能做和不该做的
 
 - 可以：用 `floattodo add` 或 inbox 加待办；用 `floattodo list` 读清单；用户让你设置服务器监控时改 `servers.json`（见第六节）；跑 `floattodo selftest` / `floattodo uitest` 自检；看数据文件夹里的文件帮忙排查。
-- 不要：改或删 `todos.json`、`history.md`、`settings.json`；删用户的待办（让用户自己在浮窗里删）；碰 API Key（`%LOCALAPPDATA%\FloatTodo\keys.json` 是加密的，只有浮窗能解开；Key 让用户自己在浮窗的「AI 安排 → 设置…」里填）；替用户跑 `install.cmd` / `uninstall.cmd`（要先问）。
+- 不要：改或删 `todos.json`、`history.md`、`settings.json`、`sync.json`、`sync-state.json`；碰同步的密钥（`%LOCALAPPDATA%\FloatTodo\sync-secrets.json`，加密的）；把配对链接（`floattodo://pair?…`，里面带着同步的密钥）发到别处或写进文件；删用户的待办（让用户自己在浮窗里删）；碰 API Key（`%LOCALAPPDATA%\FloatTodo\keys.json` 是加密的，只有浮窗能解开；Key 让用户自己在浮窗的「AI 安排 → 设置…」里填）；替用户跑 `install.cmd` / `uninstall.cmd`（要先问）。
 - 用户的待办是私人的：不要把清单内容发到别的地方。
+- 同步（浮窗 ⋯ →「同步（手机、电脑）…」）让用户自己在那个窗口里连：粘贴配对链接点「加入」，或者填自己的服务器地址点「新建同步」。连上以后，你用 `floattodo add` / inbox 加的待办也会自动同步到用户的别的设备上。
 
 ## 六、帮用户设置服务器监控
 
@@ -207,7 +208,7 @@ floattodo list --json   # 给程序读
 自检（都只用临时文件夹，不碰用户的清单，不联网）：
 
 ```bash
-floattodo selftest   # 时间解析、清单、inbox、AI 请求格式、命令行、资源监控、AI 对话：最后一行应该是 PASS
+floattodo selftest   # 时间解析、清单、inbox、AI 请求格式、命令行、资源监控、AI 对话、同步：最后一行应该是 PASS
 floattodo uitest     # 在看不见的窗口里把界面点一遍（AI 用本机的假服务）：最后一行应该是 PASS
 ```
 
@@ -225,6 +226,10 @@ floattodo uitest     # 在看不见的窗口里把界面点一遍（AI 用本机
 | 「资源监控」那一栏没出现 | 浮窗 ⋯ 里勾上「显示资源监控」 |
 | AI 安排：401 / 403 | API Key 不对或没权限，让用户在设置里重新填 |
 | AI 安排：404 | 模型名或接口地址写错了 |
+| 同步：「暂时连不上，会自动重试」 | 网络、代理或者同步服务器没开。浮窗用 Windows 的系统代理设置；连上以后自动补传，改动不会丢 |
+| 同步：「这台设备已经被移出同步」 | 在别的设备上被「移出」了：让用户点「断开同步…」，再用新的配对链接加入 |
+| 同步：「服务器上的内容解不开」 | 配对链接不是这份同步的：断开，在已经连上的设备上重新「添加设备」拿一个新链接 |
+| 同步：「这台服务器不能再新建同步」 | 服务器上已经有一份同步了：在已经连上的设备上点「添加设备」，用配对链接加入 |
 | AI 安排：连不上 | 网络或代理问题。浮窗用 Windows 的系统代理设置；在国内连 Claude / GPT 一般要开代理，或者在设置里换成「兼容接口」用 DeepSeek（`https://api.deepseek.com`，模型 `deepseek-chat`）、通义千问等 |
 | 别的问题 | 让用户截图，并把 `floattodo selftest` 的输出、Windows 版本（`winver`）一起发给作者 |
 

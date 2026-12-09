@@ -76,6 +76,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
     private var hotKeySettings: HotKeySettings?
     private var planWindow: NSWindow?
     private var planSession: PlanSession?
+    private var syncWindow: NSWindow?
+    /// 同步（没有就是这次运行不同步，比如截图）。
+    private let sync: SyncEngine?
+    private var syncWatch: AnyCancellable?
     private let aiOptions: AIOptions
     /// 盯着 inbox 文件夹：别的程序（命令行、Claude Code）放进来的待办马上加进清单。
     private var inboxWatch: DispatchSourceFileSystemObject?
@@ -84,8 +88,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
 
     init(store: TodoStore, planner: TimePlannerSource, ai: AIMonitor, system: SystemMonitor,
          snapshot: Snapshot? = nil, uiTest: Bool = false,
-         defaults: UserDefaults = .standard, registerHotKey: Bool = true, aiOptions: AIOptions = AIOptions()) {
+         defaults: UserDefaults = .standard, registerHotKey: Bool = true, aiOptions: AIOptions = AIOptions(),
+         sync: SyncEngine? = nil) {
         self.store = store
+        self.sync = sync
         self.planner = planner
         self.ai = ai
         self.system = system
@@ -114,6 +120,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
                 summaryModel?.step(snapshot.summaryOffset)
             } else if snapshot.view == "hotkey" {
                 extra = makeHotKeyWindow()
+            } else if snapshot.view == "sync" {
+                extra = makeSyncWindow()
             } else if snapshot.view == "plan" {
                 extra = makePlanWindow()
                 if snapshot.planDemo {
@@ -136,6 +144,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
         observeEnvironment()
         watchDueTimes()
         watchInbox()
+        startSync()
         if uiTest {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
                 guard let self else { return }
@@ -151,6 +160,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
     /// 退出前断开和服务器的连接（服务器那头的小脚本会随之结束）。
     func applicationWillTerminate(_ notification: Notification) {
         system.stop()
+        MainActor.assumeIsolated { sync?.stop() }
     }
 
     /// 被 `kill` 结束时也走正常的退出流程。
@@ -183,6 +193,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
         ui.releaseKey = { [weak self] in self?.endSummon() }
         ui.openSummary = { [weak self] in self?.openSummary(nil) }
         ui.openHotKeySettings = { [weak self] in self?.openHotKeySettings(nil) }
+        ui.openSync = { [weak self] in self?.openSync(nil) }
         ui.editServers = { [weak self] in self?.editServers(nil) }
         ui.toggleDueSound = { [weak self] in self?.toggleDueSound(nil) }
         ui.openPlanner = { [weak self] text in self?.openPlanner(text: text) }
@@ -593,7 +604,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
         if closing === hotKeyWindow { hotKeySettings?.cancelRecording() }
         // 小窗口都关掉以后，把键盘还给之前在用的应用（不然焦点会落到浮窗上）。
         if closing === planWindow { planSession?.cancel() }
-        let stillOpen = [summaryWindow, hotKeyWindow, planWindow].contains { $0 != nil && $0 !== closing && $0?.isVisible == true }
+        if closing === syncWindow { MainActor.assumeIsolated { sync?.closePairing() } }
+        let stillOpen = [summaryWindow, hotKeyWindow, planWindow, syncWindow].contains { $0 != nil && $0 !== closing && $0?.isVisible == true }
         guard !stillOpen else { return }
         DispatchQueue.main.async { [weak self] in self?.returnToPreviousApp() }
     }
@@ -797,7 +809,43 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
 
     /// 睡醒后网络要过几秒才恢复，稍等一下再重连服务器。
     @objc private func didWake(_ sender: Any?) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.system.reconnect() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            self?.system.reconnect()
+            MainActor.assumeIsolated { self?.sync?.syncNow() }
+        }
+    }
+
+    // MARK: 同步
+
+    /// 连着同步的话开始工作；菜单里「同步」后面显示现在的状态。
+    private func startSync() {
+        guard let sync else { return }
+        MainActor.assumeIsolated {
+            syncWatch = sync.$phase.combineLatest(sync.$config).receive(on: DispatchQueue.main).sink { [weak self] phase, config in
+                MainActor.assumeIsolated {
+                    self?.ui.syncLabel = config == nil ? "" : SyncEngine.shortLabel(phase)
+                }
+            }
+            if !uiTest { sync.start() }
+        }
+    }
+
+    private func makeSyncWindow() -> NSWindow? {
+        if let syncWindow { return syncWindow }
+        guard let sync else { return nil }
+        let window = UtilityWindow.make(title: "同步", size: NSSize(width: 440, height: 420), resizable: false)
+        let host = NSHostingController(rootView: SyncSettingsView(sync: sync))
+        host.sizingOptions = [.preferredContentSize]
+        window.contentViewController = host
+        window.center()
+        window.delegate = self
+        syncWindow = window
+        return window
+    }
+
+    @objc private func openSync(_ sender: Any?) {
+        guard let window = makeSyncWindow() else { return }
+        present(window)
     }
 
     @objc private func screensChanged(_ sender: Any?) {
@@ -824,6 +872,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWi
         if name == "plan" {
             openPlanner(text: nil)
             return planWindow
+        }
+        if name == "sync" {
+            openSync(nil)
+            return syncWindow
         }
         openHotKeySettings(nil)
         return hotKeyWindow

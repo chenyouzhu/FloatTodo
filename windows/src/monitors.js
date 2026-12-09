@@ -12,6 +12,7 @@ const { spawn } = require('child_process');
 const { EventEmitter } = require('events');
 const { Worker } = require('worker_threads');
 const { AITracker, AIScanner, demoRows } = require('./core/aiscan');
+const { AIUsageReader, usageDemo } = require('./core/aiusage');
 const { ALERT } = require('./core/monitorview');
 
 // ---------------------------------------------------------------------------
@@ -164,12 +165,18 @@ class FrontWatcher extends EventEmitter {
 
 class AIMonitor extends EventEmitter {
   /** home / env：读谁的记录（测试时换成临时文件夹）。silent：测试、截图时不出声，也不看前台应用。
-   *  inline：不开后台线程，直接在这里扫描（后台线程开不起来时也会自动退回这样）。 */
-  constructor({ home, env = {}, enabled = true, sound = true, silent = false, demo = false, inline = false, interval = 2000 } = {}) {
+   *  inline：不开后台线程，直接在这里扫描（后台线程开不起来时也会自动退回这样）。
+   *  usageState：记 Antigravity 每天步数起点的小文件（浮窗的数据文件夹里）；demoLimit：示例里 Claude 撞到了上限。 */
+  constructor({ home, env = {}, enabled = true, sound = true, silent = false, demo = false, inline = false, interval = 2000,
+    usageState = null, demoLimit = false } = {}) {
     super();
     this.home = home;
     this.env = env;
+    this.usageState = usageState;
     this.isDemo = !!demo;
+    /** 三个工具的额度 / 用量（显示在这一栏顶上）。 */
+    this.usage = this.isDemo ? usageDemo(Date.now(), demoLimit) : null;
+    this.reader = null;
     this.available = this.isDemo ? true : AIScanner.isAvailable({ home, env });
     this.enabled = this.isDemo ? true : !!enabled;
     this.sound = this.isDemo ? false : !!sound;
@@ -225,11 +232,15 @@ class AIMonitor extends EventEmitter {
     }
   }
 
-  /** 扫描一次（后台线程里做；上一次还没回来就跳过）。返回扫描到的对话。 */
+  /** 扫描一次（后台线程里做；上一次还没回来就跳过）。返回 { snapshots, usage }。 */
   scan(now) {
     if (this.inline || !this.ensureWorker()) {
       if (!this.scanner) this.scanner = new AIScanner({ home: this.home, env: this.env });
-      return Promise.resolve(this.scanner.scan(now));
+      if (!this.reader) this.reader = new AIUsageReader({ home: this.home, env: this.env, stateFile: this.usageState });
+      const snapshots = this.scanner.scan(now);
+      let usage = null;
+      try { usage = this.reader.read(now, this.scanner.antigravityRows()); } catch { usage = null; }
+      return Promise.resolve({ snapshots, usage });
     }
     return new Promise((resolve) => {
       this.waiting = resolve;
@@ -240,11 +251,12 @@ class AIMonitor extends EventEmitter {
   ensureWorker() {
     if (this.worker) return true;
     try {
-      const worker = new Worker(path.join(__dirname, 'core', 'aiworker.js'), { workerData: { home: this.home, env: this.env } });
+      const worker = new Worker(path.join(__dirname, 'core', 'aiworker.js'),
+        { workerData: { home: this.home, env: this.env, usageState: this.usageState } });
       worker.on('message', (message) => {
         const resolve = this.waiting;
         this.waiting = null;
-        if (resolve) resolve(message && Array.isArray(message.snapshots) ? message.snapshots : []);
+        if (resolve) resolve({ snapshots: message && Array.isArray(message.snapshots) ? message.snapshots : [], usage: message ? message.usage : null });
       });
       const fail = () => {
         if (this.worker !== worker) return;
@@ -253,7 +265,7 @@ class AIMonitor extends EventEmitter {
         this.inline = true;
         const resolve = this.waiting;
         this.waiting = null;
-        if (resolve) resolve([]);
+        if (resolve) resolve({ snapshots: [], usage: null });
       };
       worker.on('error', fail);
       worker.on('exit', fail);
@@ -270,7 +282,8 @@ class AIMonitor extends EventEmitter {
     this.busy = true;
     try {
       const now = Date.now();
-      const snapshots = await this.scan(now);
+      const { snapshots, usage } = await this.scan(now);
+      this.applyUsage(usage);
       this.apply(snapshots, now);
     } finally {
       this.busy = false;
@@ -290,6 +303,13 @@ class AIMonitor extends EventEmitter {
     const front = this.watcher.app;
     const worthSound = fresh.some((a) => !a.app || a.app !== front || (a.duration == null ? Infinity : a.duration) >= 30000);
     if (worthSound) this.emit('sound');
+  }
+
+  applyUsage(usage) {
+    if (!this.enabled || !this.timer || !usage) return;
+    if (JSON.stringify(usage) === JSON.stringify(this.usage)) return;
+    this.usage = usage;
+    this.emit('change');
   }
 
   publish(now = Date.now()) {

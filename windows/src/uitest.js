@@ -5,9 +5,14 @@
 
 const http = require('http');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const { spawn, spawnSync } = require('child_process');
+const { TodoStore } = require('./core/store');
+const { SyncEngine, FileSecretStore } = require('./core/syncengine');
 const plan = require('./core/plan');
 const { DueDate } = require('./core/due');
+const { planCandidates } = require('./core/aiusage');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -40,6 +45,16 @@ function startStub() {
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => resolve({ server, requests, url: `http://127.0.0.1:${server.address().port}` }));
   });
+}
+
+/** 本机的 Python（从源码目录跑、旁边有 server/ 时，用它起一个真的同步服务）。 */
+function python() {
+  const candidates = process.platform === 'win32' ? ['python', 'py'] : ['/usr/bin/python3', 'python3'];
+  for (const p of candidates) {
+    const r = spawnSync(p, ['-c', 'print(1)'], { encoding: 'utf8' });
+    if (r.status === 0) return p;
+  }
+  return null;
 }
 
 async function runUITest(ctx) {
@@ -78,6 +93,9 @@ async function runUITest(ctx) {
   const tomorrow = DueDate.of(new Date(Date.now() + 86400000)).dateString;
 
   let stub = null;
+  let syncServer = null;
+  let peer = null;
+  const temporary = [];
   if (!ctx.test.aiEndpoint) {
     stub = await startStub();
     ctx.test.aiEndpoint = stub.url;
@@ -468,9 +486,18 @@ async function runUITest(ctx) {
     agdb.close();
     check(await waitFor(() => js(`(document.querySelector('[data-ai="antigravity:ag-1"]')?.textContent || '').includes('第 7 步')`), 8000)
       && eq(fs.readdirSync(agDir), ['conversation_summaries.db']), 'AI 对话：Antigravity 的对话也看得到，不在它的文件夹里留下文件');
+    check(await waitFor(() => js(`(document.querySelector('[data-mon="ai"] .ai-usage [data-usage="antigravity"]')?.textContent || '').startsWith('Antigravity今天 1 个对话 · ')
+      && !document.querySelector('[data-usage="claude"]') && !document.querySelector('[data-usage="codex"]')`), 8000)
+      && fs.existsSync(path.join(ctx.dataDir, 'ai-usage.json')), 'AI 用量：这一栏顶上写着 Antigravity 今天的对话数；步数起点存进浮窗自己的数据文件夹；没装的工具不显示');
+    const planFile = planCandidates(aiHome, {})[0];
+    fs.mkdirSync(path.dirname(planFile), { recursive: true });
+    fs.writeFileSync(planFile, JSON.stringify({ version: 2, samples: [{ t: Date.now() - 120000, org: 'a', u: { sd: 37 } }] }));
+    const claudeShown = await waitFor(() => js(`(document.querySelector('[data-usage="claude"]')?.textContent || '') === 'Claude每周37%2 分钟前'
+      && document.querySelectorAll('[data-usage="claude"] .gauge').length === 2`), 8000);
+    check(claudeShown, `AI 用量：Claude 应用存了用量以后，Claude 那一行显示每周用了百分之几、多久以前查的：${await js(`document.querySelector('[data-usage="claude"]')?.textContent`)}`);
     await click('[data-fold="ai"]');
-    check(await waitFor(() => ctx.settings.foldAI === true && js(`!document.querySelector('[data-mon="ai"] .ai-row') && document.querySelector('[data-fold="ai"]').textContent === 'AI 对话 · 1 个进行中'`)),
-      'AI 对话：折叠后只留下没看过的提醒（现在没有）');
+    check(await waitFor(() => ctx.settings.foldAI === true && js(`!document.querySelector('[data-mon="ai"] .ai-row') && !document.querySelector('.ai-usage') && document.querySelector('[data-fold="ai"]').textContent === 'AI 对话 · 1 个进行中'`)),
+      'AI 对话：折叠后只留下没看过的提醒（现在没有），用量也收起来');
     await click('[data-fold="ai"]');
     await waitFor(() => !ctx.settings.foldAI);
 
@@ -487,11 +514,123 @@ async function runUITest(ctx) {
     check(files.length === 2 && files.every((f) => fs.existsSync(f)) && fs.readFileSync(files[1], 'utf8').trim().replace(/\s/g, '') === '[]',
       '「编辑服务器列表…」：在数据文件夹里放一份空的 servers.json 和填写说明');
 
+    // 同步窗口
+    const syncWin = ctx.openSyncWindow();
+    watchErrors(syncWin);
+    await ctx.waitRendered(syncWin);
+    const sjs = (code) => js(code, syncWin);
+    const fill = (selector, value) => sjs(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event('input')); return true; })()`);
+    const syncMessage = async () => {
+      await waitFor(() => sjs(`!window.__sync.page.busy && !!window.__sync.page.message`), 15000);
+      return sjs(`document.querySelector('#message').hidden ? '' : document.querySelector('#message').textContent`);
+    };
+    const chinese = (text) => /[\u4e00-\u9fff]/.test(text);
+    check(await sjs(`!document.querySelector('#setup').hidden && document.querySelector('#connected').hidden && document.querySelector('#join').disabled && document.querySelector('#create').disabled`),
+      '同步：还没连上时显示「加入」和「新建同步」，没填时按钮是灰的');
+    await fill('#link', 'floattodo://pair?u=x');
+    check(await sjs(`!document.querySelector('#join').disabled`), '同步：粘贴了链接，「加入」就能点');
+    await click('#join', syncWin);
+    let said = await syncMessage();
+    check(chinese(said) && !ctx.sync().isConnected, `同步：链接不对，用中文说哪里不对（${said}）`);
+    await fill('#server', 'http://example.com');
+    await click('#create', syncWin);
+    said = await syncMessage();
+    check(chinese(said) && !ctx.sync().isConnected, `同步：外网的地址不是 https，不让连（${said}）`);
+    const closedPort = await new Promise((resolve) => {
+      const s = http.createServer();
+      s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
+    });
+    await fill('#server', `http://127.0.0.1:${closedPort}`);
+    await click('#create', syncWin);
+    said = await syncMessage();
+    check(chinese(said) && !ctx.sync().isConnected && await sjs(`!document.querySelector('#create').disabled`), `同步：服务器连不上，说清楚原因，按钮恢复（${said}）`);
+
+    const script = path.join(__dirname, '..', '..', 'server', 'floattodo_sync.py');
+    const py = fs.existsSync(script) ? python() : null;
+    if (!py) {
+      process.stdout.write('  skip  同步：没找到 server/floattodo_sync.py 或 Python，跳过连真服务器的那几步\n');
+    } else {
+      const serverData = fs.mkdtempSync(path.join(os.tmpdir(), 'floattodo-sync-server-'));
+      const peerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'floattodo-sync-peer-'));
+      temporary.push(serverData, peerDir);
+      spawnSync(py, ['-I', script, 'allow-spaces', '--data', serverData, '1']);
+      const port = 18000 + Math.floor(Math.random() * 2000);
+      syncServer = spawn(py, ['-I', script, 'serve', '--data', serverData, '--port', String(port)], { stdio: 'ignore' });
+      const base = `http://127.0.0.1:${port}`;
+      const up = await waitFor(async () => { try { return (await fetch(base + '/v1/health')).ok; } catch { return false; } }, 10000);
+      check(up, '同步：本机起了一个测试用的同步服务');
+
+      await fill('#server', base);
+      await click('#create', syncWin);
+      check(await waitFor(() => sjs(`!document.querySelector('#connected').hidden && document.querySelector('#setup').hidden`), 10000) && ctx.sync().isConnected,
+        '同步：填地址点「新建同步」，连上了');
+      check(await waitFor(() => sjs(`document.querySelector('#status-title').textContent.startsWith('已同步') && document.querySelectorAll('#devices .device').length === 1 && !!document.querySelector('#devices .tag')`), 10000),
+        '同步：显示「已同步」，设备列表里有「本机」');
+
+      await click('#add-device', syncWin);
+      check(await waitFor(() => sjs(`!document.querySelector('#pairing').hidden && !!document.querySelector('#qr svg') && document.querySelector('#add-device').hidden && document.querySelector('#expiry').textContent.includes('前有效')`), 8000),
+        '同步：「添加设备…」出二维码和有效时间');
+      await click('#copy', syncWin);
+      await waitFor(() => !!ctx.copiedLink());
+      const link = ctx.copiedLink();
+      check(link.startsWith('floattodo://pair?') && link === ctx.sync().pairing.link && await sjs(`document.querySelector('#copy').textContent === '已复制'`),
+        '同步：「复制配对链接」（测试时不动系统剪贴板）');
+
+      // 另一台设备（在这里用同一套代码扮演）用这个链接加入
+      const peerStore = new TodoStore(peerDir);
+      peerStore.add('手机上的待办');
+      peer = new SyncEngine({
+        store: peerStore, secrets: new FileSecretStore(path.join(peerDir, 'sync-secrets.json')), fetch: globalThis.fetch,
+        deviceName: 'iPhone', pollWait: 3, debounce: 100,
+      });
+      let joined = true;
+      try { await peer.join(link); } catch (error) { joined = error; }
+      check(joined === true, `同步：另一台设备用配对链接加入${joined === true ? '' : '：' + joined.message}`);
+      const mine = store.items.map((i) => i.title);
+      check(await waitFor(() => mine.every((t) => peerStore.items.some((i) => i.title === t)), 10000), `同步：另一台设备收到这边的 ${mine.length} 条待办`);
+      check(await waitFor(() => !!item('手机上的待办') && js(`!!${rowSelector('手机上的待办')}`), 10000), '同步：那边的待办出现在浮窗里');
+      check(await waitFor(() => sjs(`document.querySelectorAll('#devices .device').length === 2 && document.querySelector('#devices').textContent.includes('iPhone')`), 10000),
+        '同步：那台设备一传东西过来，设备列表就多了它');
+      await click('#pair-done', syncWin);
+      check(await waitFor(() => sjs(`document.querySelector('#pairing').hidden && !document.querySelector('#add-device').hidden`)) && !ctx.sync().pairing,
+        '同步：点「完成」收起二维码');
+
+      store.add('电脑上刚加的');
+      check(await waitFor(() => peerStore.items.some((i) => i.title === '电脑上刚加的'), 10000), '同步：这边加一条，几秒内传过去');
+      peerStore.toggle(peerStore.items.find((i) => i.title === '电脑上刚加的').id);
+      check(await waitFor(() => item('电脑上刚加的') && item('电脑上刚加的').done, 10000), '同步：那边打勾，这边也勾上');
+
+      ctx.setSyncConfirm(false);
+      await sjs(`document.querySelector('#devices [data-remove]').click()`);
+      await sleep(800);
+      check(await sjs(`document.querySelectorAll('#devices .device').length === 2`) && peer.isConnected, '同步：「移出」选了取消，什么都不变');
+      ctx.setSyncConfirm(true);
+      await sjs(`document.querySelector('#devices [data-remove]').click()`);
+      check(await waitFor(() => sjs(`document.querySelectorAll('#devices .device').length === 1`), 8000), '同步：确定「移出」，那台设备从列表里消失');
+      check(await waitFor(() => peer.phase.kind === 'revoked', 15000), '同步：被移出的设备知道自己被移出了');
+
+      ctx.setSyncConfirm(false);
+      await click('#disconnect', syncWin);
+      await sleep(600);
+      check(ctx.sync().isConnected && await sjs(`document.querySelector('#setup').hidden`), '同步：「断开同步…」选了取消，还连着');
+      ctx.setSyncConfirm(true);
+      const count = store.items.length;
+      await click('#disconnect', syncWin);
+      check(await waitFor(() => sjs(`!document.querySelector('#setup').hidden && document.querySelector('#connected').hidden`), 10000) && !ctx.sync().isConnected
+        && store.items.length === count && !fs.existsSync(path.join(ctx.dataDir, 'sync.json')),
+        '同步：确定断开，回到没连上的样子，待办都还在');
+    }
+    syncWin.close();
+    check(await waitFor(() => !ctx.syncWin()), '同步：关掉窗口');
+
     check(errors.length === 0, `界面没有报错${errors.length ? '：' + errors.join(' / ') : ''}`);
   } catch (error) {
     check(false, '测试中途出错：' + (error && error.stack || error));
   } finally {
     if (stub) stub.server.close();
+    if (peer) peer.stop();
+    if (syncServer && syncServer.exitCode == null) syncServer.kill();
+    for (const dir of temporary) fs.rmSync(dir, { recursive: true, force: true });
   }
 
   process.stdout.write(`\n${failures.length ? 'FAIL' : 'PASS'}：${passed} 项通过，${failures.length} 项没通过\n`);

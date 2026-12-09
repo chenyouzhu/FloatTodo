@@ -1036,21 +1036,26 @@ final class TodoStore: ObservableObject {
 
     /// 日期变了就整理一次：已完成的记入历史；每天重复的恢复为未完成；
     /// 已完成的一次性待办移除；没做完的留到今天。
+    /// 今天才做完的不动（开着同步时，别的设备今天勾掉的可能比这台先到）。
     func rolloverIfNeeded() {
-        let today = Self.dayString(clock())
+        let now = clock()
+        let today = Self.dayString(now)
         guard today != day else { return }
         if !day.isEmpty {
-            appendHistory(day: day, items.filter { $0.done })
+            let startOfToday = Calendar.current.startOfDay(for: now)
+            func doneBefore(_ item: TodoItem) -> Bool { item.done && (item.doneAt ?? .distantPast) < startOfToday }
+            appendHistory(day: day, items.filter(doneBefore))
             var kept: [TodoItem] = []
             for var item in items {
-                if item.daily {
+                if !doneBefore(item) {
+                    if item.daily, let due = item.due { item.due = due.moved(toDayOf: now) }
+                    kept.append(item)
+                } else if item.daily {
                     item.done = false
                     item.doneAt = nil
                     SubTree.setAll(&item.children, done: false)
                     // 每天重复的待办如果定了到期时间，跟着挪到今天（几点不变）。
-                    if let due = item.due { item.due = due.moved(toDayOf: clock()) }
-                    kept.append(item)
-                } else if !item.done {
+                    if let due = item.due { item.due = due.moved(toDayOf: now) }
                     kept.append(item)
                 }
             }
@@ -1067,6 +1072,23 @@ final class TodoStore: ObservableObject {
         f.timeZone = .current
         f.dateFormat = "yyyy-MM-dd"
         return f.string(from: date)
+    }
+
+    // MARK: 同步
+
+    /// 同步合并好以后整份换掉（顺序、内容都以 local 为准）。
+    /// 别的设备清掉了本机还看得到的已完成待办，先记进本机的 history.md，每周小结不漏。
+    func replaceAll(_ local: SyncLocal) {
+        let keep = Set(local.items.map { $0.id })
+        let cleared = items.filter { $0.done && !keep.contains($0.id) }
+        if !cleared.isEmpty {
+            let byDay = Dictionary(grouping: cleared) { Self.dayString($0.doneAt ?? clock()) }
+            for day in byDay.keys.sorted() { appendHistory(day: day, byDay[day]!) }
+        }
+        items = local.items.filter { !$0.done } + local.items.filter { $0.done }
+        var seen = Set<String>()
+        categories = local.categories.filter { seen.insert($0.id).inserted }
+        save()
     }
 
     // MARK: 读写

@@ -197,15 +197,19 @@ if let i = arguments.firstIndex(of: "--tp-file"), arguments.indices.contains(i +
 let showAIKey = "showAISessions"
 let aiSoundKey = "aiSessionSound"
 let ai: AIMonitor
+let aiUsageState = store.directory.appendingPathComponent("ai-usage.json")
 if arguments.contains("--ai-demo") {
-    ai = AIMonitor(demo: AIMonitor.demoRows(now: Date()))
+    // --ai-limit：示例里 Claude 撞到了每周上限
+    ai = AIMonitor(demo: AIMonitor.demoRows(now: Date()), usage: AIUsage.demo(now: Date(), claudeLimited: arguments.contains("--ai-limit")))
 } else if let i = arguments.firstIndex(of: "--ai-home"), arguments.indices.contains(i + 1) {
-    ai = AIMonitor(home: URL(fileURLWithPath: arguments[i + 1], isDirectory: true), enabled: true, soundEnabled: false, silent: true)
+    ai = AIMonitor(home: URL(fileURLWithPath: arguments[i + 1], isDirectory: true), enabled: true, soundEnabled: false, silent: true,
+                   usageState: aiUsageState)
 } else if isTestRun {
     ai = AIMonitor(enabled: arguments.contains("--ai-live"), soundEnabled: false, silent: true)
 } else {
     ai = AIMonitor(enabled: UserDefaults.standard.object(forKey: showAIKey) as? Bool ?? true,
-                   soundEnabled: UserDefaults.standard.object(forKey: aiSoundKey) as? Bool ?? true)
+                   soundEnabled: UserDefaults.standard.object(forKey: aiSoundKey) as? Bool ?? true,
+                   usageState: aiUsageState)
     ai.onEnabledChange = { UserDefaults.standard.set($0, forKey: showAIKey) }
     ai.onSoundChange = { UserDefaults.standard.set($0, forKey: aiSoundKey) }
 }
@@ -241,13 +245,20 @@ if isTestRun {
     if let i = arguments.firstIndex(of: "--ai-endpoint"), arguments.indices.contains(i + 1) { aiOptions.testEndpoint = arguments[i + 1] }
 }
 
+// 同步：截图时 --view sync 显示示例（--sync-pair 再打开添加设备，--sync-off 显示还没连上的样子）；其余情况读数据文件夹里的同步设置（没设就不联网）。
+let sync: SyncEngine? = MainActor.assumeIsolated {
+    let engine = SyncEngine(store: store)
+    if snapshot?.view == "sync" && !arguments.contains("--sync-off") { engine.loadDemo(pairing: arguments.contains("--sync-pair")) }
+    return snapshot == nil || snapshot?.view == "sync" ? engine : nil
+}
+
 let app = NSApplication.shared
 // 调试、自测时用另一份设置，也不登记全局快捷键（--hotkey-live 除外），免得影响正在用的那一份。
 let controller = AppController(store: store, planner: planner, ai: ai, system: system,
                                snapshot: snapshot, uiTest: arguments.contains("--uitest"),
                                defaults: isTestRun ? (UserDefaults(suiteName: "local.floattodo.debug") ?? .standard) : .standard,
                                registerHotKey: !isTestRun || arguments.contains("--hotkey-live"),
-                               aiOptions: aiOptions)
+                               aiOptions: aiOptions, sync: sync)
 app.delegate = controller
 // 平时不占程序坞；--regular 仅调试用（让自动化测试工具能找到这个应用）。
 app.setActivationPolicy(arguments.contains("--regular") ? .regular : .accessory)

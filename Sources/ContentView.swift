@@ -20,6 +20,9 @@ final class UIState: ObservableObject {
     var editServers: () -> Void = {}
     var openSummary: () -> Void = {}
     var openHotKeySettings: () -> Void = {}
+    var openSync: () -> Void = {}
+    /// 菜单里「同步」后面的状态（没连同步时是空的）。
+    @Published var syncLabel = ""
     var toggleDueSound: () -> Void = {}
     /// 打开「AI 安排」窗口；给了文字就直接交给 AI。
     var openPlanner: (String?) -> Void = { _ in }
@@ -602,6 +605,7 @@ struct HeaderView: View {
                 Toggle("待办到点时响一声", isOn: Binding(get: { ui.dueSound }, set: { _ in ui.toggleDueSound() }))
                 Button("每周小结…") { ui.openSummary() }
                 Button("AI 安排…") { ui.openPlanner(nil) }
+                Button(ui.syncLabel.isEmpty ? "同步（手机、电脑）…" : "同步（\(ui.syncLabel)）…") { ui.openSync() }
                 Divider()
                 Button(ui.hotKeyLabel.isEmpty ? "全局快捷键…" : "全局快捷键（\(ui.hotKeyLabel)）…") { ui.openHotKeySettings() }
                 Toggle("始终置顶", isOn: Binding(get: { ui.pinned }, set: { _ in ui.togglePinned() }))

@@ -8,6 +8,7 @@ enum AISelfTest {
         claude(root: root.appendingPathComponent("ai-claude", isDirectory: true), check)
         codex(root: root.appendingPathComponent("ai-codex", isDirectory: true), check)
         antigravity(root: root, check)
+        usage(root: root.appendingPathComponent("ai-usage", isDirectory: true), check)
     }
 
     // MARK: 提醒逻辑
@@ -242,6 +243,7 @@ enum AISelfTest {
         check(found.first?.phase == .idle && found.first?.title == "用预览当标题" && found.first?.appBundleID == nil,
               "AI·Antigravity：没有标题时用预览；命令行里的对话不关联应用")
         check(sideFiles(a.db).isEmpty, "AI·Antigravity：读数据库时不在它的文件夹里留下任何文件：\(sideFiles(a.db))")
+        check(scanner.antigravityRows()?.count == 4, "AI·用量：Antigravity 的所有对话（包括子对话、以前的）都交给用量去数")
         _ = exec(a.db, "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', step_count = 15 WHERE conversation_id = 'c-run'")
         found = scanner.scan(now: now).sorted { $0.id < $1.id }
         check(found.last?.phase == .idle, "AI·Antigravity：状态回到 IDLE 后识别为已结束")
@@ -276,5 +278,177 @@ enum AISelfTest {
         _ = exec(d.db, "UPDATE conversation_summaries SET last_modified_time = '\(stamp(-5 * 3600))' WHERE conversation_id = 'c-run'")
         let stale = AIScanner(home: d.home, scratch: root.appendingPathComponent("scratch")).scan(now: now).first { $0.id == "antigravity:c-run" }
         check(stale?.phase == .idle && stale?.outcome == .stalled, "AI·Antigravity：状态卡在 RUNNING 却几小时没动过的，不算进行中")
+    }
+
+    // MARK: 用量
+
+    private static func usage(root: URL, _ check: (Bool, String) -> Void) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Chicago") ?? .current
+        func local(_ y: Int, _ m: Int, _ d: Int, _ h: Int, _ min: Int) -> Date {
+            calendar.date(from: DateComponents(year: y, month: m, day: d, hour: h, minute: min)) ?? Date()
+        }
+        let t0 = local(2026, 12, 8, 10, 0)   // 周二上午
+
+        // 文字
+        check(AIUsageText.windowName(300) == "5 小时" && AIUsageText.windowName(10080) == "每周" && AIUsageText.windowName(1440) == "1 天",
+              "AI·用量：额度窗口的叫法")
+        let whens = [local(2026, 12, 8, 15, 20), local(2026, 12, 9, 8, 0), local(2026, 12, 11, 21, 5), local(2026, 12, 20, 9, 0)]
+            .map { AIUsageText.when($0, now: t0, calendar: calendar) }
+        check(whens == ["15:20", "明天 08:00", "周五 21:05", "12月20日"], "AI·用量：重置时间写成今天 / 明天 / 周几 / 几月几日：\(whens)")
+        let passed = AIUsage.Window(usedPercent: 64, minutes: 300, resetsAt: t0.addingTimeInterval(-60))
+        check(passed.current(now: t0).usedPercent == 0 && AIUsageText.reset(passed, now: t0, calendar: calendar) == "已重置",
+              "AI·用量：过了重置时间就从零开始")
+        let weekly = AIUsage.ClaudeLimit(status: "rejected", kind: "seven_day_overage_included", resetsAt: local(2026, 12, 10, 21, 0), recorded: t0)
+        check(AIUsageText.claude(weekly, now: t0, calendar: calendar).text == "每周额度用完了 · 周四 21:00 恢复"
+              && AIUsageText.claude(weekly, now: local(2026, 12, 10, 21, 1), calendar: calendar).text == "没碰到上限"
+              && AIUsageText.claude(nil, now: t0).warn == false,
+              "AI·用量：Claude 撞到每周上限时写几点恢复，过了恢复时间就不再提")
+        let warning = AIUsage.ClaudeLimit(status: "allowed_warning", kind: "five_hour", resetsAt: local(2026, 12, 8, 13, 0), recorded: t0)
+        check(AIUsageText.claude(warning, now: t0, calendar: calendar).text == "5 小时额度快用完了 · 13:00 重置", "AI·用量：Claude 快到上限时提醒")
+
+        // Codex：最后一条带额度的 token_count
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let sessions = home.appendingPathComponent(".codex/sessions/2026/12/08", isDirectory: true)
+        let archived = home.appendingPathComponent(".codex/archived_sessions", isDirectory: true)
+        try? fm.createDirectory(at: sessions, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: archived, withIntermediateDirectories: true)
+        let r1 = Int(t0.addingTimeInterval(2 * 3600).timeIntervalSince1970)
+        let r2 = Int(t0.addingTimeInterval(3 * 86400).timeIntervalSince1970)
+        let rollout = [
+            #"{"timestamp":"2026-12-08T15:50:00.000Z","type":"session_meta","payload":{"id":"x","source":"cli"}}"#,
+            #"{"timestamp":"2026-12-08T15:55:00.000Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"codex","primary":{"used_percent":3.0,"window_minutes":300,"resets_at":1},"secondary":null}}}"#,
+            #"{"timestamp":"2026-12-08T15:58:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10}},"rate_limits":{"limit_id":"codex","primary":{"used_percent":8.0,"window_minutes":300,"resets_at":\#(r1)},"secondary":{"used_percent":10.0,"window_minutes":10080,"resets_at":\#(r2)},"credits":{"has_credits":false}}}}"#,
+            #"{"timestamp":"2026-12-08T15:59:00.000Z","type":"response_item","payload":{"type":"message","content":"像 \"token_count\" 和 \"rate_limits\":{ 这样的字"}}"#,
+            #"{"timestamp":"2026-12-08T16:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":null}}"#,
+        ].joined(separator: "\n") + "\n"
+        try? rollout.write(to: sessions.appendingPathComponent("rollout-2026-12-08T09-50-00-aaaa.jsonl"), atomically: true, encoding: .utf8)
+        let old = #"{"timestamp":"2026-12-01T10:00:00.000Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":90.0,"window_minutes":300,"resets_in_seconds":600}}}}"# + "\n"
+        let oldURL = archived.appendingPathComponent("rollout-2026-12-01T04-00-00-bbbb.jsonl")
+        try? old.write(to: oldURL, atomically: true, encoding: .utf8)
+        try? fm.setAttributes([.modificationDate: t0.addingTimeInterval(-7 * 86400)], ofItemAtPath: oldURL.path)
+
+        let legacy = AIUsageReader.codexLimits(in: Data(old.utf8))
+        check(legacy?.primary?.resetsAt == AIScanner.isoDate("2026-12-01T10:10:00Z"), "AI·用量：旧版 Codex 记的「还有几秒重置」也认得")
+
+        let reader = AIUsageReader(home: home, stateURL: root.appendingPathComponent("ai-usage.json"), chunkSize: 1024)
+        var result = reader.read(now: t0, antigravity: nil)
+        check(result.codex?.primary == AIUsage.Window(usedPercent: 8, minutes: 300, resetsAt: Date(timeIntervalSince1970: TimeInterval(r1)))
+              && result.codex?.secondary?.usedPercent == 10 && result.codex?.secondary?.minutes == 10080
+              && result.codex?.recorded == AIScanner.isoDate("2026-12-08T15:58:00Z"),
+              "AI·用量：Codex 取最近一次记下的 5 小时和每周额度（跳过没有额度的记录、对话里的字、更早的文件）")
+        check(result.antigravity == nil && !result.claudePresent && !result.isEmpty, "AI·用量：没装的工具不显示")
+
+        // Claude：找撞到上限的那一行（文件按 1 KB 一块读，有一行比一块还长）
+        let project = home.appendingPathComponent(".claude/projects/-tmp-demo", isDirectory: true)
+        try? fm.createDirectory(at: project, withIntermediateDirectories: true)
+        func quota(_ time: String, _ status: String, _ kind: String, _ resets: Date) -> String {
+            #"{"type":"assistant","timestamp":"\#(time)","isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"limit"}]},"quotaLimits":{"status":"\#(status)","resetsAt":\#(Int(resets.timeIntervalSince1970)),"rateLimitType":"\#(kind)","isUsingOverage":false}}"#
+        }
+        let filler = #"{"type":"user","message":{"role":"user","content":"\#(String(repeating: "长", count: 300))"}}"#
+        let huge = #"{"type":"user","message":{"role":"user","content":"\#(String(repeating: "x", count: 3000)) 说到 \"quotaLimits\":{ 也不算"}}"#
+        let lines = [filler, filler, huge, quota("2026-12-08T14:00:00.000Z", "rejected", "seven_day_overage_included", local(2026, 12, 10, 21, 0)), filler,
+                     quota("2026-12-01T14:00:00.000Z", "rejected", "five_hour", local(2026, 12, 1, 13, 0))]
+        let transcript = project.appendingPathComponent("s1.jsonl")
+        try? (lines.joined(separator: "\n") + "\n").write(to: transcript, atomically: true, encoding: .utf8)
+        let stale = project.appendingPathComponent("s0.jsonl")
+        try? (quota("2026-11-20T14:00:00.000Z", "rejected", "five_hour", local(2026, 12, 30, 0, 0)) + "\n").write(to: stale, atomically: true, encoding: .utf8)
+        try? fm.setAttributes([.modificationDate: t0.addingTimeInterval(-10 * 86400)], ofItemAtPath: stale.path)
+
+        result = reader.read(now: t0, antigravity: nil)
+        check(result.claudePresent && result.claudeLimit?.kind == "seven_day_overage_included" && result.claudeLimit?.recorded == AIScanner.isoDate("2026-12-08T14:00:00Z"),
+              "AI·用量：Claude 找到最近一次撞到上限的记录（跨块的行、超长的行、十天没动的文件都处理对了）：\(result.claudeLimit?.kind ?? "-")")
+        check(AIUsageText.claude(result.claudeLimit, now: t0, calendar: calendar).text == "每周额度用完了 · 周四 21:00 恢复", "AI·用量：Claude 那一行写着几点恢复")
+
+        // 追加一笔新的：只读新加的部分（30 秒看一次）
+        let handle = try? FileHandle(forWritingTo: transcript)
+        _ = try? handle?.seekToEnd()
+        handle?.write(Data((filler + "\n" + quota("2026-12-08T16:00:00.000Z", "allowed_warning", "five_hour", local(2026, 12, 8, 13, 0)) + "\n").utf8))
+        try? handle?.close()
+        result = reader.read(now: t0.addingTimeInterval(10), antigravity: nil)
+        check(result.claudeLimit?.kind == "seven_day_overage_included", "AI·用量：Claude 的记录 30 秒才重新看一次")
+        result = reader.read(now: t0.addingTimeInterval(31), antigravity: nil)
+        check(result.claudeLimit?.status == "allowed_warning" && result.claudeLimit?.kind == "five_hour", "AI·用量：Claude 追加的新记录也读到")
+
+        // Claude 应用自己存的用量（百分比）
+        check(result.claudePlan == nil, "AI·用量：Claude 应用没存过用量时不显示进度条")
+        let appFolder = home.appendingPathComponent("Library/Application Support/Claude", isDirectory: true)
+        try? fm.createDirectory(at: appFolder, withIntermediateDirectories: true)
+        func ms(_ date: Date) -> Int { Int(date.timeIntervalSince1970 * 1000) }
+        let history = #"{"version":2,"samples":[{"t":\#(ms(t0.addingTimeInterval(-86400))),"org":"a","u":{"sd":40}},"#
+            + #"{"t":\#(ms(t0.addingTimeInterval(-3 * 3600))),"org":"b","u":{"fh":12,"oa":0,"cw":1}},"#
+            + #"{"t":\#(ms(t0.addingTimeInterval(-2 * 3600))),"org":"a","u":{"sd":63,"xu":0}}]}"#
+        try? history.write(to: appFolder.appendingPathComponent("plan-usage-history.json"), atomically: true, encoding: .utf8)
+        result = reader.read(now: t0.addingTimeInterval(32), antigravity: nil)
+        let plan = result.claudePlan
+        check(plan?.recorded == t0.addingTimeInterval(-2 * 3600)
+              && plan?.windows == [AIUsage.Window(usedPercent: 63, minutes: 10080, resetsAt: local(2026, 12, 10, 21, 0))],
+              "AI·用量：Claude 取 Claude 应用最近一次查到的每周用量；每周几点重置从撞上限的记录推出来：\(String(describing: plan))")
+        check(plan.map { AIUsageText.claudeReset($0.windows[0], recorded: $0.recorded, now: t0, calendar: calendar) } == "周四 21:00 重置 · 2 小时前"
+              && AIUsageText.claudeReset(AIUsage.Window(usedPercent: 5, minutes: 10080, resetsAt: local(2026, 12, 13, 3, 0)), recorded: t0.addingTimeInterval(-600), now: t0, calendar: calendar) == "周日 03:00 重置"
+              && AIUsageText.claudeReset(AIUsage.Window(usedPercent: 5, minutes: 10080, resetsAt: t0.addingTimeInterval(-1)), recorded: t0.addingTimeInterval(-86400), now: t0) == "已重置",
+              "AI·用量：Claude 进度条下面写几点重置，数不新鲜了再写是多久以前查的")
+        check(AIUsageReader.nextWeekly(after: local(2026, 12, 8, 10, 0), anchor: local(2026, 12, 6, 3, 0)) == local(2026, 12, 13, 3, 0)
+              && AIUsageReader.nextWeekly(after: local(2026, 12, 13, 3, 0), anchor: local(2026, 12, 6, 3, 0)) == local(2026, 12, 20, 3, 0)
+              && AIUsageReader.nextWeekly(after: local(2026, 11, 30, 0, 0), anchor: local(2026, 12, 6, 3, 0)) == local(2026, 12, 6, 3, 0),
+              "AI·用量：每周额度每 7 天同一时间重置，往前往后都推得对")
+        let sample = AIUsageReader.PlanSample(time: t0, values: ["fh": 30, "sd": 50, "so": 10])
+        let soon = t0.addingTimeInterval(600), later = t0.addingTimeInterval(5 * 3600 + 1)
+        let fresh = AIUsageReader.claudePlan(sample, now: soon, weeklyReset: nil, fiveHour: nil)
+        let expired = AIUsageReader.claudePlan(sample, now: later, weeklyReset: nil, fiveHour: nil)
+        check(fresh?.windows.map(\.minutes) == [300, 10080] && fresh?.windows.allSatisfy({ $0.resetsAt == nil }) == true
+              && fresh.map { AIUsageText.claudeReset($0.windows[0], recorded: t0, now: soon) } == "10 分钟前"
+              && expired?.windows[0].current(now: later).usedPercent == 0
+              && expired.map { AIUsageText.claudeReset($0.windows[0], recorded: t0, now: later) } == "已重置",
+              "AI·用量：Claude 的 5 小时额度不知道几点重置时写多久以前查的；查完过了 5 小时就算重置了；最多两个进度条")
+        let exact = AIUsage.ClaudeLimit(status: "allowed_warning", kind: "five_hour", resetsAt: t0.addingTimeInterval(3600), recorded: t0)
+        check(AIUsageReader.claudePlan(sample, now: soon, weeklyReset: nil, fiveHour: exact)?.windows[0].resetsAt == t0.addingTimeInterval(3600)
+              && AIUsageText.label(AIUsageReader.claudePlan(.init(time: t0, values: ["so": 10]), now: soon, weeklyReset: nil, fiveHour: nil)!.windows[0]) == "每周 Opus",
+              "AI·用量：撞过 5 小时上限的话用准确的重置时间；Opus 额度单独叫")
+        check(AIUsageReader.latestPlanSample(Data(#"{"version":1,"samples":[{"t":1000,"fh":5,"sd":null}]}"#.utf8)) == .init(time: Date(timeIntervalSince1970: 1), values: ["fh": 5])
+              && AIUsageReader.latestPlanSample(Data("坏了".utf8)) == nil,
+              "AI·用量：Claude 应用旧版的用量记录也认得；文件坏了不出错")
+        let chatOnly = root.appendingPathComponent("chat-only", isDirectory: true)
+        let chatFolder = chatOnly.appendingPathComponent("Library/Application Support/Claude", isDirectory: true)
+        try? fm.createDirectory(at: chatFolder, withIntermediateDirectories: true)
+        try? #"{"version":2,"samples":[{"t":\#(ms(t0)),"org":"a","u":{"fh":7,"sd":20}}]}"#.write(to: chatFolder.appendingPathComponent("plan-usage-history.json"), atomically: true, encoding: .utf8)
+        let chatUsage = AIUsageReader(home: chatOnly, stateURL: nil).read(now: soon, antigravity: nil)
+        check(chatUsage.claudePresent && chatUsage.claudeLimit == nil && chatUsage.claudePlan?.windows.count == 2,
+              "AI·用量：只用 Claude 应用、没用过 Claude Code，也显示 Claude 的用量")
+
+        // Antigravity：今天的对话数和步数
+        func row(_ id: String, _ steps: Int, _ modified: Date, nested: Bool = false) -> AIScanner.AGRow {
+            AIScanner.AGRow(id: id, title: "", steps: steps, modified: modified, lastInput: nil, status: "", notFullyIdle: false,
+                            killed: false, nested: nested, fromCLI: false)
+        }
+        var counter = AGDayCounter()
+        counter.update(["a": 10, "b": 4], today: "2026-12-08")
+        check(counter.stepsToday(["a": 10, "b": 4]) == 0, "AI·用量：第一次打开时，Antigravity 的步数从现在开始算")
+        counter.update(["a": 15, "b": 4, "c": 7], today: "2026-12-08")
+        check(counter.stepsToday(["a": 15, "b": 4, "c": 7]) == 12, "AI·用量：涨的步数 + 今天新开的对话的步数")
+        counter.update(["a": 16, "b": 4, "c": 7], today: "2026-12-09")
+        check(counter.stepsToday(["a": 16, "b": 4, "c": 7]) == 1 && counter.base == ["a": 15, "b": 4, "c": 7],
+              "AI·用量：换了一天，从昨天最后看到的步数重新算（新的一天里走的 1 步）")
+
+        let morning = local(2026, 12, 8, 9, 0)
+        let rows = [row("x", 20, morning), row("y", 5, morning.addingTimeInterval(-86400)), row("sub", 3, morning, nested: true)]
+        let state = root.appendingPathComponent("ai-usage.json")
+        var ag = reader.countAntigravity(rows, now: t0, calendar: calendar)
+        check(ag == AIUsage.Antigravity(conversations: 1, steps: 0, stepsSince: t0) && fm.fileExists(atPath: state.path),
+              "AI·用量：今天动过的顶层对话算 1 个；起点存进浮窗自己的数据文件夹")
+        check(AIUsageText.antigravity(ag, calendar: calendar) == "今天 1 个对话 · 10:00 以来 0 步", "AI·用量：第一天写明步数从几点算起")
+        ag = reader.countAntigravity([row("x", 26, t0), row("y", 5, morning.addingTimeInterval(-86400)), row("sub", 5, t0, nested: true),
+                                      row("new", 4, t0)], now: t0.addingTimeInterval(5), calendar: calendar)
+        check(ag.conversations == 2 && ag.steps == 12, "AI·用量：Antigravity 今天 2 个对话、12 步（子对话的步数也算）：\(ag)")
+        let reopened = AIUsageReader(home: home, stateURL: state)
+        check(reopened.counter.day == "2026-12-08" && reopened.counter.base["x"] == 20 && reopened.counter.from == t0
+              && reopened.state.claudeWeeklyReset == local(2026, 12, 10, 21, 0), "AI·用量：重新打开浮窗，今天的起点和 Claude 每周几点重置都还在")
+        var next = reopened.counter
+        next.update(["x": 30], today: "2026-12-09")
+        check(next.from == nil && AIUsageText.antigravity(.init(conversations: 2, steps: 12)) == "今天 2 个对话 · 12 步"
+              && AIUsageText.antigravity(.init(conversations: 0, steps: 0)) == "今天还没用",
+              "AI·用量：Antigravity 那一行的写法")
     }
 }

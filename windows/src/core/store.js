@@ -924,21 +924,27 @@ class TodoStore {
 
   // 每日整理
 
-  /** 日期变了就整理一次：已完成的记入历史；每天重复的恢复为未完成；已完成的一次性待办移除；没做完的留到今天。 */
+  /** 日期变了就整理一次（和 Mac 版一样）：今天以前做完的记入历史；其中每天重复的恢复为未完成，一次性的移除；
+   * 没做完的、今天才做完的留着（同步时别的设备今天已经勾掉的，不会被晚开机的这台改回去）。 */
   rolloverIfNeeded() {
-    const today = dayString(this.clock());
+    const now = this.clock();
+    const today = dayString(now);
     if (today === this.day) return false;
     if (this.day) {
-      this.appendHistory(this.day, this.items.filter((i) => i.done));
+      const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const doneBefore = (item) => item.done && (item.doneAt ? item.doneAt.getTime() : -Infinity) < startOfToday.getTime();
+      this.appendHistory(this.day, this.items.filter(doneBefore));
       const kept = [];
       for (const item of this.items) {
-        if (item.daily) {
+        if (!doneBefore(item)) {
+          // 每天重复的待办如果定了到期时间，跟着挪到今天（几点不变）。
+          if (item.daily && item.due) item.due = item.due.movedToDayOf(now);
+          kept.push(item);
+        } else if (item.daily) {
           item.done = false;
           item.doneAt = null;
           SubTree.setAll(item.children, false);
-          if (item.due) item.due = item.due.movedToDayOf(this.clock());
-          kept.push(item);
-        } else if (!item.done) {
+          if (item.due) item.due = item.due.movedToDayOf(now);
           kept.push(item);
         }
       }
@@ -947,6 +953,28 @@ class TodoStore {
     this.day = today;
     this.save();
     return true;
+  }
+
+  // 同步
+
+  /** 同步合并好以后整份换掉（顺序、内容都以 local 为准）。
+   * 别的设备清掉了本机还看得到的已完成待办，先记进本机的 history.md（按做完的那天），历史不漏。 */
+  replaceAll(local) {
+    const keep = new Set(local.items.map((i) => i.id));
+    const cleared = this.items.filter((i) => i.done && !keep.has(i.id));
+    if (cleared.length) {
+      const byDay = new Map();
+      for (const item of cleared) {
+        const day = dayString(item.doneAt || this.clock());
+        if (!byDay.has(day)) byDay.set(day, []);
+        byDay.get(day).push(item);
+      }
+      for (const day of [...byDay.keys()].sort()) this.appendHistory(day, byDay.get(day));
+    }
+    this.items = local.items.filter((i) => !i.done).concat(local.items.filter((i) => i.done));
+    const seen = new Set();
+    this.categories = local.categories.filter((c) => !seen.has(c.id) && seen.add(c.id)).map((c) => ({ id: c.id, name: c.name, color: c.color }));
+    this.save();
   }
 }
 

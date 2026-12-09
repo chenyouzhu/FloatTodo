@@ -169,6 +169,7 @@ enum SelfTest {
         PlanSelfTest.run(root: root, check: check)
         SystemSelfTest.run(root: root, check: check)
         SubItemSelfTest.run(root: root, check: check)
+        MainActor.assumeIsolated { SyncSelfTest.run(root: root, check: check) }
 
         print(failures == 0 ? "SELFTEST PASS" : "SELFTEST FAILED (\(failures))")
         return failures == 0

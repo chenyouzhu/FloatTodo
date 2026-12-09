@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:">
+<title>同步</title>
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="sync.css">
+</head>
+<body>
+<div id="page">
+  <!-- 还没连上 -->
+  <div id="setup" hidden>
+    <div class="intro">
+      <p class="lead">在自己的服务器上同步 Mac、iPhone 和 Windows 上的待办。</p>
+      <p class="hint">待办在设备上加密以后才上传，服务器上只有一串看不懂的密文；密钥只在你自己的设备之间传。</p>
+    </div>
+    <section class="box">
+      <h2>已经在别的设备上连好了</h2>
+      <p class="hint">在那台设备的「同步」里点「添加设备」，把配对链接粘贴到这里。</p>
+      <div class="row">
+        <input id="link" class="mono" placeholder="floattodo://pair?…" spellcheck="false" autocomplete="off">
+        <button class="btn primary" id="join" disabled>加入</button>
+      </div>
+    </section>
+    <section class="box">
+      <h2>这是第一台设备</h2>
+      <p class="hint">填同步服务的地址，新建一份同步，这台电脑上的待办会原样传上去。</p>
+      <div class="row">
+        <input id="server" placeholder="https://todo.example.com" spellcheck="false" autocomplete="off">
+        <button class="btn" id="create" disabled>新建同步</button>
+      </div>
+    </section>
+  </div>
+
+  <!-- 已经连上 -->
+  <div id="connected" hidden>
+    <div class="status">
+      <span class="dot" id="dot"></span>
+      <div class="status-text">
+        <div id="status-title"></div>
+        <div class="hint selectable" id="status-detail"></div>
+      </div>
+      <button class="btn small" id="sync-now">立即同步</button>
+    </div>
+    <section class="pairing" id="pairing" hidden>
+      <div class="pair-top">
+        <div class="qr" id="qr" role="img" aria-label="配对二维码"></div>
+        <div class="pair-text">
+          <h3>添加设备</h3>
+          <p>iPhone：打开浮窗待办，在「同步」里扫这个二维码（用系统相机扫也行）。</p>
+          <p>Mac、Windows：点「复制配对链接」，粘贴到那边「同步」的「加入」里。</p>
+          <p class="muted" id="expiry"></p>
+        </div>
+      </div>
+      <div class="row">
+        <button class="btn small" id="copy">复制配对链接</button>
+        <span class="spacer"></span>
+        <button class="btn small" id="pair-done">完成</button>
+      </div>
+      <p class="warn">链接里带着密钥：只发给自己的设备，别发到群里。</p>
+    </section>
+    <section class="box">
+      <h2>设备</h2>
+      <div id="devices"></div>
+      <button class="btn small" id="add-device">添加设备…</button>
+    </section>
+    <div class="footer">
+      <span class="hint" id="key-where"></span>
+      <span class="spacer"></span>
+      <button class="btn small" id="disconnect">断开同步…</button>
+    </div>
+  </div>
+
+  <div id="busy" hidden><span class="spinner"></span><span>正在连接…</span></div>
+  <div id="message" class="selectable" hidden></div>
+</div>
+<script src="sync.js"></script>
+</body>
+</html>

@@ -103,6 +103,13 @@ struct AISection: View {
                 }
             }
 
+            if !folded, !ai.usage.isEmpty {
+                // 「几点重置」「已重置」每 30 秒核对一次。
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    AIUsageView(usage: ai.usage, now: context.date)
+                }
+            }
+
             if folded && rows.isEmpty {
                 EmptyView()
             } else if ai.rows.isEmpty {

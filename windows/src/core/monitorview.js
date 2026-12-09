@@ -3,6 +3,7 @@
 // 规则和 Mac 版一样。
 
 const { TOOLS } = require('./aiscan');
+const usageText = require('./aiusage');
 const { diskTotal, diskFraction, memoryFraction, primaryDisk, gpuFraction, topConsumers } = require('./system');
 
 // ---------------------------------------------------------------------------
@@ -112,8 +113,51 @@ function aiCounts(rows) {
   };
 }
 
+/** 这一栏顶上的用量：每个工具一行（Claude、Antigravity 是一句话，Codex 是两个小进度条）。 */
+function aiUsage(usage, now) {
+  if (!usage) return null;
+  const lines = [];
+  const gauge = (w, reset) => {
+    if (!w) return null;
+    const shown = usageText.currentWindow(w, now);
+    const fraction = Math.min(1, Math.max(0, shown.usedPercent / 100));
+    return { label: usageText.label(shown), text: percent(fraction), fraction, level: usageLevel(fraction), reset };
+  };
+  if (usage.claudePresent) {
+    const c = usageText.claudeText(usage.claudeLimit, now);
+    const plan = usage.claudePlan;
+    if (!c.warn && plan) {
+      lines.push({
+        tool: 'claude', name: toolName('claude'),
+        gauges: [plan.windows[0], plan.windows[1]].map((w) => w && gauge(w, usageText.claudeReset(w, plan.recorded, now))),
+        tip: `Claude 应用在 ${usageText.moment(plan.recorded)} 查到的用量。它只在你 24 小时内点开过任务栏右下角的 Claude 图标时，才每 15 分钟自己查一次；点一下那个图标就会更新`,
+      });
+    } else {
+      lines.push({
+        tool: 'claude', name: toolName('claude'), text: c.text, warn: c.warn,
+        tip: c.warn ? `Claude 在 ${usageText.moment(usage.claudeLimit.recorded)} 撞到上限时记下的恢复时间`
+          : 'Claude 应用还没在这台电脑上存过用量：点一下任务栏右下角的 Claude 图标，它就会查一次',
+      });
+    }
+  }
+  if (usage.codex) {
+    const gauges = [usage.codex.primary, usage.codex.secondary].map((w) => w && gauge(w, usageText.resetText(w, now)));
+    lines.push({
+      tool: 'codex', name: toolName('codex'), gauges,
+      tip: `Codex 上次在这台电脑上运行时（${usageText.moment(usage.codex.recorded)}）记下的数；在别的电脑上用掉的，要等这台再用一次才更新`,
+    });
+  }
+  if (usage.antigravity) {
+    lines.push({
+      tool: 'antigravity', name: toolName('antigravity'), text: usageText.antigravityText(usage.antigravity), warn: false,
+      tip: '今天动过的 Antigravity 对话和走的步数（Antigravity 不在本机记额度）',
+    });
+  }
+  return lines.length ? { lines } : null;
+}
+
 /** 「AI 对话」一栏，加上标题栏上的小标记、收起时标题上的那句话。 */
-function aiSection(rows, now, { folded = false, collapsed = false } = {}) {
+function aiSection(rows, now, { folded = false, collapsed = false, usage = null } = {}) {
   const { alertCount, runningCount, latest } = aiCounts(rows);
   const shown = folded ? rows.filter((r) => r.alert) : rows;
   let badge = null;
@@ -122,6 +166,7 @@ function aiSection(rows, now, { folded = false, collapsed = false } = {}) {
   return {
     title: runningCount > 0 ? `AI 对话 · ${runningCount} 个进行中` : 'AI 对话',
     folded,
+    usage: folded ? null : aiUsage(usage, now),
     ack: alertCount > 0,
     // 折叠后只留下还没看过的提醒；没有提醒就只剩标题。
     empty: !folded && rows.length === 0 ? '没有进行中的对话' : null,
@@ -333,6 +378,6 @@ function systemSection(machines, now, { folded = false, localBase = 1024 } = {})
 }
 
 module.exports = {
-  byteText, percent, usageLevel, elapsed, ago, aiRow, aiCounts, aiSection,
+  byteText, percent, usageLevel, elapsed, ago, aiRow, aiCounts, aiSection, aiUsage,
   shareText, coresText, rateText, consumerLines, machineRow, systemSection, sortedDisks, ALERT,
 };

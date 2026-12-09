@@ -624,6 +624,19 @@ final class AIScanner {
         return best.values.map { $0.snapshot }
     }
 
+    /// 「用量」用：两个数据库里所有对话（包括子对话）各取最近改动过的那份；没有 Antigravity 时是 nil。
+    func antigravityRows() -> [AGRow]? {
+        guard !agCache.isEmpty else { return nil }
+        var best: [String: AGRow] = [:]
+        for entry in agCache.values {
+            for row in entry.rows {
+                if let existing = best[row.id], (existing.modified ?? .distantPast) >= (row.modified ?? .distantPast) { continue }
+                best[row.id] = row
+            }
+        }
+        return Array(best.values)
+    }
+
     /// 为了不在 Antigravity 的文件夹里留下任何东西（直接打开数据库会生成附带文件），
     /// 先把数据库拷到自己的临时文件夹，再读这份拷贝。
     static func readSummaries(_ db: URL, scratch: URL) -> [AGRow]? {
@@ -744,6 +757,8 @@ final class AIScanner {
 /// 每两秒在后台看一眼三个工具的对话状态；有对话结束（或卡住等你）时在浮窗里提醒。
 final class AIMonitor: ObservableObject {
     @Published private(set) var rows: [AIRow] = []
+    /// 三个工具的额度 / 用量（显示在这一栏顶上）。
+    @Published private(set) var usage = AIUsage()
     /// 每来一条新提醒就加一，界面据此闪一下边框。
     @Published private(set) var flash = 0
     @Published var enabled: Bool {
@@ -764,6 +779,7 @@ final class AIMonitor: ObservableObject {
     /// 这台电脑上有没有可看的记录；没有就整栏不出现。
     let isAvailable: Bool
     private let scanner: AIScanner?
+    private let usageReader: AIUsageReader?
     private var tracker = AITracker()
     private let queue = DispatchQueue(label: "local.floattodo.ai", qos: .utility)
     private var timer: DispatchSourceTimer?
@@ -771,9 +787,12 @@ final class AIMonitor: ObservableObject {
     private let silent: Bool
     private var activationObserver: NSObjectProtocol?
 
-    init(home: URL = FileManager.default.homeDirectoryForCurrentUser, enabled: Bool, soundEnabled: Bool = true, silent: Bool = false) {
+    /// usageState：记 Antigravity 每天步数起点的小文件（放在浮窗的数据文件夹里）；nil = 不记。
+    init(home: URL = FileManager.default.homeDirectoryForCurrentUser, enabled: Bool, soundEnabled: Bool = true, silent: Bool = false,
+         usageState: URL? = nil) {
         self.isAvailable = AIScanner.isAvailable(home: home)
         self.scanner = AIScanner(home: home)
+        self.usageReader = AIUsageReader(home: home, stateURL: usageState)
         self.enabled = enabled
         self.soundEnabled = soundEnabled
         self.silent = silent
@@ -788,9 +807,11 @@ final class AIMonitor: ObservableObject {
     }
 
     /// 调试截图用：直接给定要显示的行，不扫描磁盘。
-    init(demo rows: [AIRow]) {
+    init(demo rows: [AIRow], usage: AIUsage = AIUsage()) {
         self.isAvailable = true
         self.scanner = nil
+        self.usageReader = nil
+        self.usage = usage
         self.enabled = true
         self.soundEnabled = false
         self.silent = true
@@ -811,10 +832,15 @@ final class AIMonitor: ObservableObject {
         guard timer == nil, isAvailable, let scanner else { return }
         let source = DispatchSource.makeTimerSource(queue: queue)
         source.schedule(deadline: .now(), repeating: .seconds(2), leeway: .milliseconds(400))
+        let reader = usageReader
         source.setEventHandler { [weak self] in
             let now = Date()
             let snapshots = scanner.scan(now: now)
-            DispatchQueue.main.async { self?.apply(snapshots, now: now) }
+            let usage = reader?.read(now: now, antigravity: scanner.antigravityRows())
+            DispatchQueue.main.async {
+                self?.apply(snapshots, now: now)
+                if let usage { self?.applyUsage(usage) }
+            }
         }
         source.resume()
         timer = source
@@ -843,6 +869,11 @@ final class AIMonitor: ObservableObject {
             alert.appBundleID == nil || alert.appBundleID != front || (alert.duration ?? .infinity) >= 30
         }
         if worthSound { NSSound(named: NSSound.Name("Glass"))?.play() }
+    }
+
+    private func applyUsage(_ next: AIUsage) {
+        guard enabled, timer != nil, next != usage else { return }
+        usage = next
     }
 
     private func publish(now: Date) {
@@ -901,5 +932,25 @@ final class AIMonitor: ObservableObject {
             print("  \(s.tool.rawValue)  \(s.phase)  since \(age)  \(s.detail ?? "")  app=\(s.appBundleID ?? "-")  [\(s.title.prefix(4))… \(s.title.count) 字]")
         }
         print("rows shown: \(tracker.rows(now: now).count)")
+        // 用量：只打数字和时间
+        let reader = AIUsageReader(home: home, stateURL: nil)
+        let usage = reader.read(now: now, antigravity: scanner.antigravityRows())
+        print("usage: claude present=\(usage.claudePresent) limit=\(usage.claudeLimit.map { "\($0.status) \($0.kind) resets \(AIUsageText.moment($0.resetsAt)) recorded \(AIUsageText.moment($0.recorded))" } ?? "-") → \(AIUsageText.claude(usage.claudeLimit, now: now).text)")
+        if let plan = usage.claudePlan {
+            for window in plan.windows {
+                print("  claude plan \(AIUsageText.label(window)) \(window.current(now: now).usedPercent)% \(AIUsageText.claudeReset(window, recorded: plan.recorded, now: now))  (recorded \(AIUsageText.moment(plan.recorded)))")
+            }
+        } else {
+            print("  claude plan: -")
+        }
+        if let codex = usage.codex {
+            for window in [codex.primary, codex.secondary].compactMap({ $0 }) {
+                let shown = window.current(now: now)
+                print("  codex \(AIUsageText.windowName(window.minutes)) \(shown.usedPercent)% \(AIUsageText.reset(window, now: now))  (recorded \(AIUsageText.moment(codex.recorded)))")
+            }
+        } else {
+            print("  codex: -")
+        }
+        print("  antigravity: \(usage.antigravity.map { AIUsageText.antigravity($0) } ?? "-")")
     }
 }

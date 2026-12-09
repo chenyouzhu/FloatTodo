@@ -588,6 +588,20 @@ class AIScanner {
     return [...best.values()].map((b) => b.snapshot);
   }
 
+  /** 「用量」用：两个数据库里所有对话（包括子对话）各取最近改动过的那份；没有 Antigravity 时是 null。 */
+  antigravityRows() {
+    if (!this.agCache.size) return null;
+    const best = new Map();
+    for (const entry of this.agCache.values()) {
+      for (const row of entry.rows) {
+        const existing = best.get(row.id);
+        if (existing && (existing.modified || 0) >= (row.modified || 0)) continue;
+        best.set(row.id, row);
+      }
+    }
+    return [...best.values()];
+  }
+
   /** 为了不在 Antigravity 的文件夹里留下任何东西（直接打开数据库会生成附带文件），
    *  先把数据库拷到自己的临时文件夹，再读这份拷贝。 */
   static readSummaries(db, scratch) {

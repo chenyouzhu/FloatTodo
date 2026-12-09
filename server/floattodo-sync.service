@@ -1,0 +1,17 @@
+# 浮窗待办同步服务：用自己的账号跑（systemd 用户服务），不需要 root。
+#   mkdir -p ~/.config/systemd/user && cp floattodo-sync.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now floattodo-sync
+#   loginctl enable-linger $USER   # 没登录时也一直跑（多数服务器上需要管理员开一次）
+[Unit]
+Description=FloatTodo sync server
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I %h/floattodo-sync/floattodo_sync.py serve --data %h/floattodo-sync/data --host 127.0.0.1 --port 8790
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

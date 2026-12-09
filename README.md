@@ -28,7 +28,8 @@
 - **AI 安排**：在输入栏写一段话，按 `⌘↩`（或点输入栏右边的 ✨），也可以从右上角 ⋯ →「AI 安排…」打开。比如「明天上午跑 Western，下午两点到四点组会；周五前把审稿意见回了；抗体快用完了记得订；每天整理实验记录」，AI 会拆成一条条待办，标好类型、紧急、是安排还是截止、几点到几点。加进清单之前你可以先看一遍、改标题、去掉不要的。见下面的「设置 AI 安排」。
 - **命令行**：别的程序（脚本、Claude Code 这类 AI 助手）也可以往浮窗里加待办、读清单，见下面的「命令行」。
 - **每周小结**：右上角 ⋯ →「每周小结…」。这一周（周一到周日）做完了几件、每天几件、每个类型几件、具体是哪些事，可以往前翻看之前的周，也可以一键复制成文字贴进周报。它是直接从 `history.md` 统计出来的，不联网，也不用 AI。
-- **AI 对话进度**：显示 Claude Code、Codex、Antigravity 里正在进行的对话；某个对话结束了、或者停下来等你处理时，浮窗会提醒（边框闪动、可选提示音、菜单栏图标上的数字）。
+- **AI 对话进度**：显示 Claude Code、Codex、Antigravity 里正在进行的对话；某个对话结束了、或者停下来等你处理时，浮窗会提醒（边框闪动、可选提示音、菜单栏图标上的数字）。这一栏顶上还有三个工具的用量：Codex 的 5 小时 / 每周额度用了多少、几点重置；Claude 用了百分之几、几点重置（数是 Claude 应用自己查到存在本机的：它只在你 24 小时内点开过菜单栏里的 Claude 图标时才每 15 分钟查一次，所以想要新的数，每天点一下那个图标）；撞到上限时写几点恢复；Antigravity 今天的对话数和步数。
+- **同步**（1.5 起）：右上角 ⋯ →「同步…」，通过**你自己服务器上的同步服务**让几台 Mac、Windows 电脑上的清单保持一致。待办在设备上加密以后才上传，服务器看不到内容；断网照常用，联网后自动合并。第一台设备填服务地址点「新建同步」，别的设备在已连上的设备上点「添加设备」→ 复制配对链接粘贴过去。服务端只有一个 Python 文件，安装见 [`server/README.md`](server/README.md)。（iPhone 版还在做，配对二维码是给它准备的。）
 - **资源监控**：本机的 CPU、GPU、内存、磁盘；以及你能用 ssh 免密码登录的服务器的 CPU、内存、磁盘、显卡占用。点哪个数就看哪一样的详情：本机列出占得最多的程序（磁盘看哪些程序在读写），服务器列出哪些用户在用 CPU、内存、显卡（磁盘只看各个盘的容量）。
 - **TimePlanner（指尖时光）今日日程**：装了这个应用才会显示，只读。
 
@@ -124,11 +125,13 @@ floattodo list
 
 - **待办数据**只保存在本机的 `~/Library/Application Support/FloatTodo/`。
 - **AI 对话进度**来自这些工具保存在本机的状态记录，只读取标题和进行状态，不读对话内容，不修改任何文件：
-  `~/.claude/sessions` 和 `~/.claude/projects`、`~/.codex/sessions`、`~/.gemini/antigravity`。
+  `~/.claude/sessions` 和 `~/.claude/projects`、`~/.codex/sessions` 和 `~/.codex/archived_sessions`、`~/.gemini/antigravity`。
+  用量只从里面挑出额度那几个数（Codex 记下的百分比和重置时间、Claude 撞到上限时的恢复时间、Antigravity 每个对话的步数），Claude 的百分比读 Claude 应用自己存的 `~/Library/Application Support/Claude/plan-usage-history.json`；Antigravity 每天的步数起点存在浮窗自己数据文件夹里的 `ai-usage.json`。
 - **服务器监控**用你自己的 ssh 配置和密钥连接你填写的服务器，只运行查看 CPU、内存、磁盘、显卡占用的只读命令（`/proc`、`ps`、`df`、`nvidia-smi`），每 10 秒按用户汇总一次各进程的用量。
 - **本机各程序的用量**只在你点开本机的详情时才统计（用系统自带的 `ps` 和显卡驱动公开的计数），收起就停。
 - **TimePlanner** 的日程从它导出给桌面小组件的文件里读取，第一次读取时系统会询问是否允许。
 - **AI 安排**只在你点「让 AI 安排」时连接你选的 AI 服务，发送的内容见上面「设置 AI 安排」。API Key 存在钥匙串里。
+- **同步**只在你连上以后连接你填的同步服务地址，传的是加密过的待办（AES-256-GCM），密钥只在你自己的设备之间传，服务器看不到内容。
 - 除此之外，除了你填写的服务器，应用自己不发起任何网络连接，没有统计，没有上传。
 
 ## 你的数据在哪，换电脑怎么办
@@ -141,12 +144,14 @@ floattodo list
 | `history.md` | 每天做完了什么（每周小结从这里统计） |
 | `servers.json` | 要监控的服务器列表 |
 | `inbox/` | 命令行交过来、还没加进清单的待办（平时是空的） |
+| `sync.json`、`sync-state.json` | 同步的服务地址和进度（没开同步就没有；密钥在钥匙串里） |
+| `ai-usage.json` | AI 用量那一栏自己记的小数字（Antigravity 每天的起点、Claude 每周几点重置） |
 
 换电脑时，在新电脑上装好应用，再把这个文件夹整个拷过去就行（AI 安排的 Key 在钥匙串里，要在新电脑上重新填一次）。卸载：退出应用，删掉「应用程序」里的「浮窗待办」和上面这个文件夹。
 
 ## Windows 版（试用）
 
-`windows/` 里是给 Windows 用户试用的版本：同样的清单规则和文件格式（`todos.json` 两边通用），界面用 Electron（HTML + JavaScript）重写。有浮窗、子项（三级）、托盘图标、全局快捷键 Ctrl+Alt+T、到点提醒、「AI 安排」（Claude / GPT / 兼容接口，Key 用 Windows 自带的加密存在本机）、命令行 `floattodo` 和 inbox，以及和 Mac 版一样的「AI 对话」（Claude Code、Codex、Antigravity）和「资源监控」（本机 + `servers.json` 里的服务器，用 Windows 自带的 OpenSSH）。暂时没有每周小结；TimePlanner 日程只有 Mac 版有。
+`windows/` 里是给 Windows 用户试用的版本：同样的清单规则和文件格式（`todos.json` 两边通用），界面用 Electron（HTML + JavaScript）重写。有浮窗、子项（三级）、托盘图标、全局快捷键 Ctrl+Alt+T、到点提醒、「AI 安排」（Claude / GPT / 兼容接口，Key 用 Windows 自带的加密存在本机）、命令行 `floattodo` 和 inbox，以及和 Mac 版一样的「同步」「AI 对话」（Claude Code、Codex、Antigravity，连同用量）和「资源监控」（本机 + `servers.json` 里的服务器，用 Windows 自带的 OpenSSH）。暂时没有每周小结；TimePlanner 日程只有 Mac 版有。
 
 在 Mac 上打包（不用 Windows，也不用装 Node）：
 

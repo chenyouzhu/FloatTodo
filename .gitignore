@@ -13,3 +13,6 @@ Signing/
 
 # Windows 版：下载的 Electron 和打包产物
 windows/.cache/
+
+# Python 的缓存
+__pycache__/

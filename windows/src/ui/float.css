@@ -295,6 +295,15 @@
 .tool-codex { color: #1aa885; }
 .tool-antigravity { color: #4a8ff5; }
 
+/* 这一栏顶上的用量 */
+.ai-usage { display: flex; flex-direction: column; gap: 5px; padding: 3px 14px 6px; }
+.u-line { display: flex; align-items: flex-start; gap: 6px; }
+.u-tool { width: 72px; flex: none; font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; }
+.u-text { flex: 1; min-width: 0; padding-top: 1px; font-size: 11px; font-weight: 600; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.u-text.c-orange { color: var(--orange); }
+.u-gauges { flex: 1; min-width: 0; display: flex; gap: 12px; padding-top: 1px; }
+.g-reset { font-size: 10px; color: var(--text-3); white-space: nowrap; font-variant-numeric: tabular-nums; }
+
 .ai-row {
   display: flex; align-items: flex-start; gap: 8px;
   width: calc(100% - 8px); margin: 0 4px 1px; padding: 4px 8px; border-radius: 6px; text-align: left;

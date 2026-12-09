@@ -1,5 +1,5 @@
 'use strict';
-// 浮窗待办 Windows 版：主程序。管窗口、托盘、全局快捷键、到点提醒、inbox、「AI 安排」窗口。
+// 浮窗待办 Windows 版：主程序。管窗口、托盘、全局快捷键、到点提醒、inbox、「AI 安排」和「同步」窗口。
 // 清单的逻辑都在 core/ 里（和 Mac 版一样的规则、一样的文件格式）。
 //
 // 调试用的参数（都不碰真的数据）：
@@ -11,8 +11,9 @@
 //   --ai-demo 显示几行示例；--ai-home <文件夹> 读一份模拟的用户目录；--ai-live 读这台电脑上真实的记录
 //   --sys-demo 显示示例；--sys-local 只看本机；--sys-live 连真实的服务器；
 //   --sys-expand [cpu|gpu|memory|disk] 一打开就展开详情（示例数据不写哪一样时，各台展开不同的）
+//   --view sync 画「同步」窗口（示例：连着两台设备）；加 --sync-pair 正在添加设备，--sync-off 还没连上
 
-const { app, BrowserWindow, Tray, Menu, ipcMain, globalShortcut, nativeImage, screen, shell, safeStorage, nativeTheme, powerMonitor, net } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, globalShortcut, nativeImage, screen, shell, safeStorage, nativeTheme, powerMonitor, net, clipboard, dialog } = require('electron');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -25,6 +26,8 @@ const ai = require('./core/ai');
 const system = require('./core/system');
 const monitorView = require('./core/monitorview');
 const { AIMonitor } = require('./monitors');
+const { SyncEngine, FileSecretStore, ProtectedSecretStore } = require('./core/syncengine');
+const qr = require('./core/qr');
 const { defaultDirectory } = require('./cli');
 
 // ---------------------------------------------------------------------------
@@ -42,6 +45,7 @@ const test = {
   aiKey: option('--ai-key'),
   aiEndpoint: option('--ai-endpoint'),
   aiDemo: flag('--ai-demo'),
+  aiLimit: flag('--ai-limit'),
   aiHome: option('--ai-home'),
   aiLive: flag('--ai-live'),
   sysDemo: flag('--sys-demo'),
@@ -134,6 +138,8 @@ function writeKey(provider, key) {
 let store = null;
 let win = null;
 let planWin = null;
+let syncWin = null;
+let sync = null;
 let tray = null;
 let quitting = false;
 let lastTick = new Date();
@@ -338,6 +344,7 @@ function trayMenu() {
   return Menu.buildFromTemplate([
     { label: '显示浮窗', click: () => { if (settings.collapsed) setCollapsed(false); win.show(); win.focus(); } },
     { label: 'AI 安排…', click: () => openPlanner('') },
+    { label: syncMenuLabel(), click: () => openSyncWindow() },
     { type: 'separator' },
     { label: '始终置顶', type: 'checkbox', checked: !!settings.alwaysOnTop, click: (i) => setAlwaysOnTop(i.checked) },
     { label: '开机自动启动', type: 'checkbox', checked: autostartEnabled(), click: (i) => setAutostart(i.checked) },
@@ -394,16 +401,18 @@ function setAlwaysOnTop(on) {
 
 function createMonitors() {
   // AI 对话
+  // 记 Antigravity 每天步数起点的小文件，和清单放在一起
+  const usageState = path.join(dataDir, 'ai-usage.json');
   if (test.aiDemo) {
-    aiMonitor = new AIMonitor({ demo: true });
+    aiMonitor = new AIMonitor({ demo: true, demoLimit: test.aiLimit });
   } else if (test.aiHome || test.uitest) {
     const home = test.aiHome ? path.resolve(test.aiHome) : path.join(dataDir, 'ai-home');
     if (test.uitest) fs.mkdirSync(path.join(home, '.claude', 'sessions'), { recursive: true });
-    aiMonitor = new AIMonitor({ home, env: {}, enabled: true, sound: !!test.uitest, silent: !test.uitest });
+    aiMonitor = new AIMonitor({ home, env: {}, enabled: true, sound: !!test.uitest, silent: !test.uitest, usageState });
   } else if (testing) {
     aiMonitor = new AIMonitor({ home: os.homedir(), env: process.env, enabled: test.aiLive, sound: false, silent: true });
   } else {
-    aiMonitor = new AIMonitor({ home: os.homedir(), env: process.env, enabled: settings.showAI !== false, sound: settings.aiSound !== false });
+    aiMonitor = new AIMonitor({ home: os.homedir(), env: process.env, enabled: settings.showAI !== false, sound: settings.aiSound !== false, usageState });
   }
   aiMonitor.on('change', () => { pushMonitors(); updateTray(); });
   aiMonitor.on('alert', ({ color }) => { if (win && !win.isDestroyed()) win.webContents.send('flash', { color }); });
@@ -453,7 +462,7 @@ function monitorsView() {
   const now = Date.now();
   const view = { ai: null, system: null, expand: expandForTest() };
   if (aiMonitor && aiMonitor.visible) {
-    view.ai = monitorView.aiSection(aiMonitor.rows, now, { folded: !!settings.foldAI, collapsed: !!settings.collapsed });
+    view.ai = monitorView.aiSection(aiMonitor.rows, now, { folded: !!settings.foldAI, collapsed: !!settings.collapsed, usage: aiMonitor.usage });
   }
   if (systemMonitor && systemMonitor.visible) {
     view.system = monitorView.systemSection(systemMonitor.machines, now,
@@ -820,6 +829,7 @@ const menus = {
       { label: '待办按类型分组显示', type: 'checkbox', checked: !!settings.grouped, click: (i) => actions.setGrouped(i.checked) },
       { label: '待办到点时响一声', type: 'checkbox', checked: !!settings.sound, click: (i) => { settings.sound = i.checked; saveSettings(); pushState(); } },
       { label: 'AI 安排…', accelerator: 'Ctrl+Enter', click: () => openPlanner('') },
+      { label: syncMenuLabel(), click: () => openSyncWindow() },
       { label: '管理类型…', click: () => sender.send('ui', { type: 'manageCategories' }) },
       { type: 'separator' },
       { label: '始终置顶', type: 'checkbox', checked: !!settings.alwaysOnTop, click: (i) => setAlwaysOnTop(i.checked) },
@@ -889,6 +899,151 @@ function openPlanner(text) {
   });
   return planWin;
 }
+
+// ---------------------------------------------------------------------------
+// 同步：和 Mac、iPhone 经自己的服务器同步（core/sync.js、core/syncengine.js）
+
+/** 正在用的那份数据（Windows）：凭证和密钥用 DPAPI 加密放在 %LOCALAPPDATA%\FloatTodo；测试、--data-dir 时放在数据文件夹里。 */
+function syncKeepsSecretsSafely() {
+  return process.platform === 'win32' && !testing && !option('--data-dir') && safeStorage.isEncryptionAvailable();
+}
+
+function createSync() {
+  const secrets = syncKeepsSecretsSafely()
+    ? new ProtectedSecretStore(path.join(app.getPath('userData'), 'sync-secrets.json'), safeStorage)
+    : new FileSecretStore(path.join(dataDir, 'sync-secrets.json'));
+  const name = String(os.hostname() || '').trim();
+  const engine = new SyncEngine({
+    store,
+    secrets,
+    // net.fetch 走 Windows 的网络设置（包括系统代理）。
+    fetch: (url, init) => net.fetch(url, init),
+    deviceName: (name || 'Windows 电脑').slice(0, 40),
+  });
+  engine.on('change', pushSyncState);
+  if (test.view === 'sync' && !flag('--sync-off')) engine.loadDemo(flag('--sync-pair'));
+  else if (!testing) engine.start();
+  return engine;
+}
+
+function syncMenuLabel() {
+  const label = sync && sync.isConnected ? sync.shortLabel : '';
+  return label ? `同步（${label}）…` : '同步（手机、电脑）…';
+}
+
+function syncView() {
+  const view = sync.view();
+  if (view.pairing) {
+    const rows = qr.encode(view.pairing.link);
+    view.pairing.qr = rows ? qr.svg(rows, { size: 156 }) : '';
+  }
+  view.keyWhere = syncKeepsSecretsSafely() ? '密钥用 Windows 自带的加密存在这台电脑上。' : '密钥存在数据文件夹的 sync-secrets.json 里。';
+  return view;
+}
+
+function pushSyncState() {
+  if (syncWin && !syncWin.isDestroyed()) syncWin.webContents.send('sync:state', syncView());
+}
+
+/** 做一件可能出错的事，出错了把原因（中文）交给界面显示。 */
+async function syncRun(fn) {
+  try {
+    await fn();
+    return { ok: true };
+  } catch (error) {
+    if (error && error.cancelled) return { ok: true };
+    return { error: error && error.message ? error.message : String(error) };
+  }
+}
+
+/** 问一句「确定吗」。测试时不弹窗，按 syncConfirmAnswer 回答。 */
+let syncConfirmAnswer = true;
+async function syncConfirm(message, detail, action) {
+  if (testing) return syncConfirmAnswer;
+  const parent = syncWin && !syncWin.isDestroyed() ? syncWin : undefined;
+  const { response } = await dialog.showMessageBox(parent, {
+    type: 'warning', title: '同步', message, detail, buttons: [action, '取消'], defaultId: 1, cancelId: 1, noLink: true,
+  });
+  return response === 0;
+}
+
+function openSyncWindow() {
+  if (syncWin && !syncWin.isDestroyed()) {
+    if (!testing) { syncWin.show(); syncWin.focus(); }
+    return syncWin;
+  }
+  const near = win && !win.isDestroyed() ? win.getBounds() : null;
+  const area = screen.getPrimaryDisplay().workArea;
+  const width = 460;
+  const height = 520;
+  let x = near ? near.x - width - 12 : area.x + (area.width - width) / 2;
+  if (x < area.x) x = near ? near.x + near.width + 12 : area.x + 20;
+  syncWin = new BrowserWindow({
+    width, height, useContentSize: true, resizable: false, maximizable: false, minimizable: false, fullscreenable: false,
+    x: Math.round(Math.min(x, area.x + area.width - width)), y: Math.round(near ? near.y : area.y + 40),
+    title: '同步',
+    icon: iconPath,
+    show: false,
+    alwaysOnTop: !!settings.alwaysOnTop,
+    autoHideMenuBar: true,
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#202020' : '#f3f3f3',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+      offscreen: testing,
+    },
+  });
+  syncWin.setMenu(null);
+  if (test.snapshot) {
+    syncWin.setMinimumSize(1, 1);
+    syncWin.setContentSize(width * SNAPSHOT_SCALE, height * SNAPSHOT_SCALE);
+    syncWin.webContents.on('did-finish-load', () => syncWin.webContents.setZoomFactor(SNAPSHOT_SCALE));
+  }
+  syncWin.loadFile(path.join(__dirname, 'ui', 'sync.html'));
+  syncWin.once('ready-to-show', () => { if (!testing) syncWin.show(); });
+  syncWin.on('closed', () => {
+    syncWin = null;
+    if (sync) sync.closePairing();
+  });
+  syncWin.webContents.on('will-navigate', (event) => event.preventDefault());
+  syncWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  return syncWin;
+}
+
+ipcMain.handle('sync:state', () => syncView());
+ipcMain.handle('sync:create', (event, server) => syncRun(() => sync.create(String(server || ''))));
+ipcMain.handle('sync:join', (event, link) => syncRun(() => sync.join(String(link || ''))));
+ipcMain.handle('sync:now', () => { sync.syncNow(); return true; });
+ipcMain.handle('sync:pair', () => syncRun(() => sync.offerPairing()));
+ipcMain.handle('sync:closePairing', () => { sync.closePairing(); return true; });
+ipcMain.handle('sync:devices', () => sync.refreshDevices().then(() => true));
+let copiedForTest = '';
+ipcMain.handle('sync:copyLink', () => {
+  if (!sync.pairing) return false;
+  // 测试时不动系统剪贴板（用的人可能正复制着东西）。
+  if (testing) copiedForTest = sync.pairing.link;
+  else clipboard.writeText(sync.pairing.link);
+  return true;
+});
+ipcMain.handle('sync:remove', async (event, id, name) => {
+  const yes = await syncConfirm(`把「${String(name || '')}」移出同步？`, '那台设备马上就不能再同步了（它上面的待办还在）。手机丢了也可以这样把它踢出去。', '移出');
+  return yes ? syncRun(() => sync.remove(String(id || ''))) : { ok: false };
+});
+ipcMain.handle('sync:disconnect', async () => {
+  const yes = await syncConfirm('断开同步？', '这台电脑上的待办都还在，只是不再和别的设备同步。以后可以用配对链接重新加入。', '断开');
+  return yes ? syncRun(() => sync.disconnect()) : { ok: false };
+});
+ipcMain.on('sync:resize', (event, height) => {
+  if (!syncWin || syncWin.isDestroyed() || BrowserWindow.fromWebContents(event.sender) !== syncWin) return;
+  const area = screen.getDisplayMatching(syncWin.getBounds()).workArea;
+  const zoom = test.snapshot ? SNAPSHOT_SCALE : 1;
+  const wanted = Math.round(Math.max(200, Math.min(Number(height) || 0, area.height - 40)) * zoom);
+  const [w, h] = syncWin.getContentSize();
+  if (Math.abs(h - wanted) > 1) syncWin.setContentSize(w, wanted);
+});
 
 function aiSettings(provider) {
   const s = ai.loadAISettings(settings.ai, provider || null);
@@ -1069,6 +1224,7 @@ async function snapshot(file) {
   if (flag('--demo') || test.view === 'plan') seedDemo();
   let target = win;
   if (test.view === 'plan') target = openPlanner('');
+  if (test.view === 'sync') target = openSyncWindow();
   await waitRendered(target);
   if (test.view === 'edit') {
     // 平时要点开才看得到的：改时间的小卡片、类型管理、悬停时的按钮、提示条。
@@ -1112,6 +1268,7 @@ if (!testing && !app.requestSingleInstanceLock()) {
     if (process.platform === 'darwin' && app.dock) app.dock.hide();
     store = new TodoStore(dataDir);
     store.onChange(pushState);
+    sync = createSync();
     if (testing && !test.snapshot) settings.filter = 'all';
     createMonitors();
     createWindow();
@@ -1122,6 +1279,7 @@ if (!testing && !app.requestSingleInstanceLock()) {
       tick();
       // 睡醒后网络要过几秒才恢复，稍等一下再重连服务器。
       setTimeout(() => { if (systemMonitor) systemMonitor.reconnect(); }, 5000);
+      setTimeout(() => { if (sync) sync.syncNow(); }, 3000);
     });
     nativeTheme.on('updated', pushState);
     if (test.snapshot) {
@@ -1136,6 +1294,7 @@ if (!testing && !app.requestSingleInstanceLock()) {
         code = await runUITest({
           win: () => win, planWin: () => planWin, store: () => store, settings, dataDir, test, waitRendered, openPlanner, setCollapsed,
           aiMonitor: () => aiMonitor, systemMonitor: () => systemMonitor, editServers,
+          sync: () => sync, syncWin: () => syncWin, openSyncWindow, setSyncConfirm: (yes) => { syncConfirmAnswer = !!yes; }, copiedLink: () => copiedForTest,
         });
       } catch (error) {
         process.stdout.write(`界面测试没能跑完：${error && error.stack ? error.stack : error}\n`);
@@ -1156,6 +1315,7 @@ if (!testing && !app.requestSingleInstanceLock()) {
   app.on('window-all-closed', () => { if (testing) app.quit(); });
   app.on('before-quit', () => { quitting = true; });
   app.on('will-quit', () => {
+    if (sync) sync.stop();
     globalShortcut.unregisterAll();
     stopMonitors();
     clearTimeout(settingsTimer);

@@ -1,5 +1,5 @@
 'use strict';
-// 浮窗待办 Windows 版的自测：时间解析、清单、inbox、AI 请求、命令行。和 Mac 版的自测是同一批检查。
+// 浮窗待办 Windows 版的自测：时间解析、清单、inbox、AI 请求、命令行、同步。和 Mac 版的自测是同一批检查。
 // 只用临时文件夹，不碰真的数据。运行（不用装 Node，用浮窗自带的）：
 //   Windows：  set ELECTRON_RUN_AS_NODE=1 && FloatTodo.exe resources\app\test\run.js
 //   开发时：   ELECTRON_RUN_AS_NODE=1 <Electron> test/run.js
@@ -1027,6 +1027,7 @@ async function main() {
       check(found[1] && found[1].phase === 'running' && found[1].detail === '第 12 步' && found[1].app === 'antigravity', 'AI·Antigravity：状态是 RUNNING 时显示进行中和步数');
       check(found[0] && found[0].phase === 'idle' && found[0].title === '用预览当标题' && found[0].app === null, 'AI·Antigravity：没有标题时用预览；命令行里的对话不关联应用');
       check(sideFiles(A.db).length === 0 && fs.readdirSync(scratch).length === 0, `AI·Antigravity：读数据库时不在它的文件夹里留下任何文件，自己的临时拷贝也删掉：${sideFiles(A.db)}`);
+      check((ag.antigravityRows() || []).length === 4, 'AI·用量：Antigravity 的所有对话（包括子对话、以前的）都交给用量去数');
       exec(A.db, "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', step_count = 15 WHERE conversation_id = 'c-run'");
       found = ag.scan(nowMs).sort((x, y) => (x.id < y.id ? -1 : 1));
       check(found[1] && found[1].phase === 'idle', 'AI·Antigravity：状态回到 IDLE 后识别为已结束');
@@ -1063,6 +1064,7 @@ async function main() {
       m.on('sound', () => { events.sound += 1; });
       await new Promise((resolve) => setTimeout(resolve, 600));
       check(!!m.worker && m.rows.some((r) => r.id === 'claude:s-live' && r.phase === 'idle'), 'AI：在后台线程里扫描，结果回到浮窗');
+      check(!!m.usage && m.usage.claudePresent === true && m.usage.claudeLimit === null, 'AI·用量：用量也在后台线程里读，结果回到浮窗');
       write(`${me}.json`, { pid: me, sessionId: 's-live', name: '模拟对话', status: 'busy', waitingFor: 'permission', statusUpdatedAt: Date.now() });
       await new Promise((resolve) => setTimeout(resolve, 600));
       check(events.alert[0] === 'orange' && events.sound === 1 && m.alertCount === 1, `AI：卡住等你时边框闪橙色、响一声（${events.alert}，${events.sound} 声）`);
@@ -1105,6 +1107,12 @@ async function main() {
     check(fs1.includes('$parent = 1234') && fs1.includes('GetForegroundWindow') && as1.includes("Get-Process -Name 'claude'") && as1.includes('SetForegroundWindow')
       && !/Set-|Remove-|New-Item|Stop-Process/.test(fs1 + as1.replace('New-Object -ComObject WScript.Shell', '')), 'AI·Windows：PowerShell 小脚本只看、只切窗口，不改任何东西');
   }
+
+  // ---------------------------------------------------------------- AI 用量
+  await require('./aiusage').run({ check, eq, root });
+
+  // ---------------------------------------------------------------- 同步（和 Mac、iPhone）
+  await require('./sync').run({ check, eq, root, sleep });
 
   // ---------------------------------------------------------------- 结果
   fs.rmSync(root, { recursive: true, force: true });
