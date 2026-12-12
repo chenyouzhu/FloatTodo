@@ -4,6 +4,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const http = require('http');
 const u = require('../src/core/aiusage');
 const mview = require('../src/core/monitorview');
 
@@ -95,12 +96,13 @@ async function run({ check, eq, root }) {
   ] }));
   result = reader.read(t0 + 62000, null);
   const plan = result.claudePlan;
-  check(plan && plan.recorded === t0 - 2 * 3600000 && eq(plan.windows, [{ usedPercent: 63, minutes: 10080, resetsAt: local(2026, 12, 10, 21, 0), name: null }]),
+  check(plan && plan.recorded === t0 - 2 * 3600000 && eq(plan.windows, [{ usedPercent: 63, minutes: 10080, resetsAt: local(2026, 12, 10, 21, 0), name: null, resetIsLatest: false }]),
     `AI·用量：Claude 取 Claude 应用最近一次查到的每周用量；每周几点重置从撞上限的记录推出来：${JSON.stringify(plan)}`);
-  check(plan && u.claudeReset(plan.windows[0], plan.recorded, t0) === '周四 21:00 重置 · 2 小时前'
-    && u.claudeReset({ usedPercent: 5, minutes: 10080, resetsAt: local(2026, 12, 13, 3, 0) }, t0 - 600000, t0) === '周日 03:00 重置'
-    && u.claudeReset({ usedPercent: 5, minutes: 10080, resetsAt: t0 - 1 }, t0 - 86400000, t0) === '已重置',
-  'AI·用量：Claude 进度条下面写几点重置，数不新鲜了再写是多久以前查的');
+  check(plan && u.resetLine(plan.windows[0], t0) === '周四 21:00 重置' && u.staleNote(plan.recorded, t0) === '2 小时前'
+    && u.staleNote(t0 - 600000, t0) === null
+    && u.resetLine({ usedPercent: 5, minutes: 10080, resetsAt: t0 - 1 }, t0) === '已重置'
+    && u.resetLine({ usedPercent: 5, minutes: 10080, resetsAt: local(2026, 12, 13, 3, 0), resetIsLatest: true }, t0) === '最晚 周日 03:00 重置',
+  'AI·用量：进度条下面写几点重置（只知道最晚几点的写「最晚」）；数是一小时以前的，在工具名下面写多久以前');
   check(u.nextWeekly(local(2026, 12, 8, 10, 0), local(2026, 12, 6, 3, 0)) === local(2026, 12, 13, 3, 0)
     && u.nextWeekly(local(2026, 12, 13, 3, 0), local(2026, 12, 6, 3, 0)) === local(2026, 12, 20, 3, 0)
     && u.nextWeekly(local(2026, 11, 30, 0, 0), local(2026, 12, 6, 3, 0)) === local(2026, 12, 6, 3, 0),
@@ -110,12 +112,14 @@ async function run({ check, eq, root }) {
   const later = t0 + 5 * 3600000 + 1000;
   const fresh = u.claudePlan(sample, soon, null, null);
   const expired = u.claudePlan(sample, later, null, null);
-  check(eq(fresh.windows.map((w) => w.minutes), [300, 10080]) && fresh.windows.every((w) => w.resetsAt === null)
-    && u.claudeReset(fresh.windows[0], t0, soon) === '10 分钟前'
-    && u.currentWindow(expired.windows[0], later).usedPercent === 0 && u.claudeReset(expired.windows[0], t0, later) === '已重置',
-  'AI·用量：Claude 的 5 小时额度不知道几点重置时写多久以前查的；查完过了 5 小时就算重置了；最多两个进度条');
+  check(eq(fresh.windows.map((w) => w.minutes), [300, 10080]) && fresh.windows.every((w) => w.resetIsLatest)
+    && eq(fresh.windows.map((w) => w.resetsAt), [t0 + 5 * 3600000, t0 + 7 * 86400000])
+    && u.resetLine(fresh.windows[0], soon) === '最晚 15:00 重置'
+    && u.currentWindow(expired.windows[0], later).usedPercent === 0 && u.resetLine(expired.windows[0], later) === '已重置',
+  'AI·用量：Claude 不知道几点重置时写「最晚」几点（查完再过一个窗口那么久）；过了就算重置了；最多两个进度条');
   const exact = { status: 'allowed_warning', kind: 'five_hour', resetsAt: t0 + 3600000, recorded: t0 };
   check(u.claudePlan(sample, soon, null, exact).windows[0].resetsAt === t0 + 3600000
+    && u.claudePlan(sample, soon, null, exact).windows[0].resetIsLatest === false
     && u.label(u.claudePlan({ time: t0, values: { so: 10 } }, soon, null, null).windows[0]) === '每周 Opus',
   'AI·用量：撞过 5 小时上限的话用准确的重置时间；Opus 额度单独叫');
   check(eq(u.latestPlanSample('{"version":1,"samples":[{"t":1000,"fh":5,"sd":null}]}'), { time: 1000, values: { fh: 5 } })
@@ -131,6 +135,75 @@ async function run({ check, eq, root }) {
   fs.mkdirSync(path.join(appData, 'Claude'), { recursive: true });
   check(u.planCandidates(chatOnly, { APPDATA: appData, LOCALAPPDATA: path.join(base, 'nothing') })[0] === path.join(appData, 'Claude', 'plan-usage-history.json'),
     'AI·用量：Windows 上到 %APPDATA%\\Claude 里找 Claude 应用存的用量');
+
+  // Antigravity 的额度：问它在本机跑的服务（这里是测试自己开的假服务）
+  const agHome = path.join(base, 'ag-home');
+  const daemon = path.join(agHome, '.gemini', 'antigravity', 'daemon');
+  fs.mkdirSync(daemon, { recursive: true });
+  fs.writeFileSync(path.join(daemon, 'hub_999999.json'), JSON.stringify({ csrfToken: 'old-token', httpPort: 40001, httpsPort: 40002, lsVersion: '1', pid: 999999 }));
+  check(u.liveHub(agHome) === null, 'AI·用量：Antigravity 关着（进程已经不在）时不去问');
+  const reset1 = '2026-12-09T21:51:41Z';
+  const reset2 = '2026-12-08T23:02:11Z';
+  const status = JSON.stringify({ userStatus: { email: 'x', cascadeModelConfigData: { clientModelConfigs: [
+    { label: 'Gemini 4 Neon (High)', quotaInfo: { remainingFraction: 0.2, resetTime: reset1 } },
+    { label: 'Orchestrator (Neon)', quotaInfo: { remainingFraction: 0.2, resetTime: reset1 } },
+    { label: 'Gemini 4 Carbon (Low)', quotaInfo: { remainingFraction: 0.2, resetTime: reset1 } },
+    { label: 'Claude Opus 5.5 (Low)', quotaInfo: { resetTime: reset2 } },
+    { label: 'Tab', modelOrAlias: {} },
+  ] } } });
+  const seen = [];
+  let answer = 200;
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      seen.push({ method: req.method, url: req.url, token: req.headers['x-codeium-csrf-token'], protocol: req.headers['connect-protocol-version'], body });
+      res.writeHead(answer, { 'Content-Type': 'application/json' });
+      res.end(answer === 200 ? status : '{}');
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const port = server.address().port;
+    fs.writeFileSync(path.join(daemon, `hub_${process.pid}.json`), JSON.stringify({ csrfToken: 'live-token', httpPort: port, httpsPort: 1, lsVersion: '1', pid: process.pid }));
+    check(eq(u.liveHub(agHome), { port, token: 'live-token' }), 'AI·用量：找到还开着的 Antigravity 的本机服务');
+    const agState = path.join(base, 'ag-usage.json');
+    const agReader = new u.AIUsageReader({ home: agHome, stateFile: agState });
+    let agUsage = agReader.read(t0, null);
+    check(agUsage.antigravityPlan === null && agReader.agPending, 'AI·用量：问 Antigravity 的请求在后台跑，不卡住这一轮');
+    await agReader.agPending;
+    agUsage = agReader.read(t0 + 1000, null);
+    const sent = seen[0] || {};
+    check(seen.length === 1 && sent.method === 'POST' && sent.url === u.AG_PATH && sent.token === 'live-token' && sent.protocol === '1'
+      && JSON.parse(sent.body).metadata.ideName === 'antigravity',
+    'AI·用量：只问本机 127.0.0.1 上的 Antigravity 服务，带上它自己的访问令牌');
+    const agWindows = agUsage.antigravityPlan ? agUsage.antigravityPlan.windows : [];
+    check(eq(agWindows.map((w) => `${w.name} ${Math.round(w.usedPercent)}`), ['Claude 100', 'Gemini 80'])
+      && eq(agWindows.map((w) => w.resetsAt), [Date.parse(reset2), Date.parse(reset1)])
+      && agUsage.antigravityPlan.recorded === t0 && u.remaining(agWindows, t0) === 'Claude 还剩 0%，Gemini 还剩 20%',
+    `AI·用量：Antigravity 共用一份额度的模型算一组，用系列名叫（不算 Orchestrator）；用完的那组算用了 100%；用得多的排前面：${JSON.stringify(agWindows)}`);
+    const unused = u.antigravityPlan({ pools: [{ name: 'Claude', remaining: 1, resetsAt: t0 + 5 * 3600000 }], fetched: t0 });
+    check(unused.windows[0].resetsAt === null && unused.windows[0].usedPercent === 0,
+      'AI·用量：Antigravity 一点没用的那组不写重置时间（它给的只是从现在算起）');
+    answer = 403;
+    agReader.read(t0 + 30000, null);
+    check(agReader.agPending === null && seen.length === 1, 'AI·用量：Antigravity 的额度一分钟问一次');
+    agReader.read(t0 + 61000, null);
+    await agReader.agPending;
+    const failed = agReader.read(t0 + 62000, null);
+    check(seen.length === 2 && failed.antigravityPlan && failed.antigravityPlan.recorded === t0 && u.agPools('坏了') === null,
+      'AI·用量：问不到时留着上次的数');
+    const savedText = fs.readFileSync(agState, 'utf8');
+    const cached = new u.AIUsageReader({ home: path.join(base, 'nobody'), stateFile: agState }).read(t0 + 2 * 3600000, null);
+    const afterReset = Date.parse(reset2) + 1000;
+    check(cached.antigravityPlan && eq(cached.antigravityPlan.windows.map((w) => w.name), ['Claude', 'Gemini']) && cached.antigravityPlan.recorded === t0
+      && u.staleNote(cached.antigravityPlan.recorded, t0 + 2 * 3600000) === '2 小时前'
+      && u.currentWindow(cached.antigravityPlan.windows[0], afterReset).usedPercent === 0 && u.resetLine(cached.antigravityPlan.windows[0], afterReset) === '已重置'
+      && !savedText.includes('token') && !savedText.includes('"x"'),
+    'AI·用量：Antigravity 关掉以后（或重新打开浮窗）还显示上次的额度，注明是多久以前的；过了重置时间算从零开始；不存令牌和账号');
+  } finally {
+    server.close();
+  }
 
   // Antigravity：今天的对话数和步数
   const counter = u.newCounter();
@@ -161,13 +234,19 @@ async function run({ check, eq, root }) {
   check(eq(lines.map((l) => l.name), ['Claude', 'Codex', 'Antigravity'])
     && eq(lines[0].gauges.map((g) => `${g.label} ${g.text} ${g.level} ${g.reset}`), ['5 小时 22% green 13:20 重置', '每周 46% green 周六 15:00 重置'])
     && eq(lines[1].gauges.map((g) => `${g.label} ${g.text} ${g.level} ${g.reset}`), ['5 小时 38% green 12:15 重置', '每周 81% orange 周五 10:00 重置'])
-    && lines[2].text === '今天 3 个对话 · 126 步', `AI·用量：浮窗上每个工具一行：${lines.map((l) => l.text || l.gauges.map((g) => g.reset).join('/'))}`);
+    && eq(lines[2].gauges.map((g) => `${g.label} ${g.text} ${g.level} ${g.reset}`), ['Gemini 64% green 明天 06:00 重置', 'Claude 12% green 15:10 重置'])
+    && eq(lines.map((l) => l.note), [null, '5 小时前', null])
+    && lines[2].tip.includes('Gemini 还剩 36%') && lines[2].tip.includes('今天 3 个对话 · 126 步'),
+  `AI·用量：浮窗上每个工具一行；数是一小时以前的，在工具名下面注明：${JSON.stringify(lines.map((l) => [l.note, l.text || l.gauges.map((g) => g.reset).join('/')]))}`);
+  const agOnlyCount = mview.aiUsage({ ...demo, antigravityPlan: null }, t0).lines[2];
+  check(agOnlyCount.text === '今天 3 个对话 · 126 步' && !agOnlyCount.gauges && agOnlyCount.tip.includes('开着时'),
+    'AI·用量：Antigravity 还没问到过额度时，写今天的对话数和步数');
   const limited = mview.aiUsage(u.usageDemo(t0, true), t0).lines[0];
   check(limited.warn && limited.text.startsWith('每周额度用完了 · ') && !limited.gauges, 'AI·用量：Claude 撞到上限时那一行变橙色，写几点恢复');
   const noPlan = mview.aiUsage({ ...demo, claudePlan: null }, t0).lines[0];
   check(noPlan.text === '没碰到上限' && !noPlan.warn && noPlan.tip.includes('Claude 图标'), 'AI·用量：Claude 应用没存过用量时写「没碰到上限」，提示点一下 Claude 图标');
   check(mview.aiSection([], t0, { usage: demo, folded: true }).usage === null && mview.aiSection([], t0, { usage: demo }).usage.lines.length === 3
-    && mview.aiUsage({ claudePresent: false, claudeLimit: null, codex: null, antigravity: null }, t0) === null,
+    && mview.aiUsage({ claudePresent: false, claudeLimit: null, codex: null, antigravity: null, antigravityPlan: null }, t0) === null,
   'AI·用量：这一栏折叠时不显示；三个工具都没有时也不显示');
 }
 

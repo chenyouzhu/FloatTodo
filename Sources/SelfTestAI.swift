@@ -386,10 +386,12 @@ enum AISelfTest {
         check(plan?.recorded == t0.addingTimeInterval(-2 * 3600)
               && plan?.windows == [AIUsage.Window(usedPercent: 63, minutes: 10080, resetsAt: local(2026, 12, 10, 21, 0))],
               "AI·用量：Claude 取 Claude 应用最近一次查到的每周用量；每周几点重置从撞上限的记录推出来：\(String(describing: plan))")
-        check(plan.map { AIUsageText.claudeReset($0.windows[0], recorded: $0.recorded, now: t0, calendar: calendar) } == "周四 21:00 重置 · 2 小时前"
-              && AIUsageText.claudeReset(AIUsage.Window(usedPercent: 5, minutes: 10080, resetsAt: local(2026, 12, 13, 3, 0)), recorded: t0.addingTimeInterval(-600), now: t0, calendar: calendar) == "周日 03:00 重置"
-              && AIUsageText.claudeReset(AIUsage.Window(usedPercent: 5, minutes: 10080, resetsAt: t0.addingTimeInterval(-1)), recorded: t0.addingTimeInterval(-86400), now: t0) == "已重置",
-              "AI·用量：Claude 进度条下面写几点重置，数不新鲜了再写是多久以前查的")
+        check(plan.map { AIUsageText.resetLine($0.windows[0], now: t0, calendar: calendar) } == "周四 21:00 重置"
+              && plan.flatMap { AIUsageText.staleNote($0.recorded, now: t0) } == "2 小时前"
+              && AIUsageText.staleNote(t0.addingTimeInterval(-600), now: t0) == nil
+              && AIUsageText.resetLine(AIUsage.Window(usedPercent: 5, minutes: 10080, resetsAt: t0.addingTimeInterval(-1)), now: t0) == "已重置"
+              && AIUsageText.resetLine(AIUsage.Window(usedPercent: 5, minutes: 10080, resetsAt: local(2026, 12, 13, 3, 0), resetIsLatest: true), now: t0, calendar: calendar) == "最晚 周日 03:00 重置",
+              "AI·用量：进度条下面写几点重置（只知道最晚几点的写「最晚」）；数是一小时以前的，在工具名下面写多久以前")
         check(AIUsageReader.nextWeekly(after: local(2026, 12, 8, 10, 0), anchor: local(2026, 12, 6, 3, 0)) == local(2026, 12, 13, 3, 0)
               && AIUsageReader.nextWeekly(after: local(2026, 12, 13, 3, 0), anchor: local(2026, 12, 6, 3, 0)) == local(2026, 12, 20, 3, 0)
               && AIUsageReader.nextWeekly(after: local(2026, 11, 30, 0, 0), anchor: local(2026, 12, 6, 3, 0)) == local(2026, 12, 6, 3, 0),
@@ -398,13 +400,15 @@ enum AISelfTest {
         let soon = t0.addingTimeInterval(600), later = t0.addingTimeInterval(5 * 3600 + 1)
         let fresh = AIUsageReader.claudePlan(sample, now: soon, weeklyReset: nil, fiveHour: nil)
         let expired = AIUsageReader.claudePlan(sample, now: later, weeklyReset: nil, fiveHour: nil)
-        check(fresh?.windows.map(\.minutes) == [300, 10080] && fresh?.windows.allSatisfy({ $0.resetsAt == nil }) == true
-              && fresh.map { AIUsageText.claudeReset($0.windows[0], recorded: t0, now: soon) } == "10 分钟前"
+        check(fresh?.windows.map(\.minutes) == [300, 10080] && fresh?.windows.allSatisfy({ $0.resetIsLatest }) == true
+              && fresh?.windows.map(\.resetsAt) == [t0.addingTimeInterval(5 * 3600), t0.addingTimeInterval(7 * 86400)]
+              && fresh.map { AIUsageText.resetLine($0.windows[0], now: soon, calendar: calendar) } == "最晚 15:00 重置"
               && expired?.windows[0].current(now: later).usedPercent == 0
-              && expired.map { AIUsageText.claudeReset($0.windows[0], recorded: t0, now: later) } == "已重置",
-              "AI·用量：Claude 的 5 小时额度不知道几点重置时写多久以前查的；查完过了 5 小时就算重置了；最多两个进度条")
+              && expired.map { AIUsageText.resetLine($0.windows[0], now: later) } == "已重置",
+              "AI·用量：Claude 不知道几点重置时写「最晚」几点（查完再过一个窗口那么久）；过了就算重置了；最多两个进度条")
         let exact = AIUsage.ClaudeLimit(status: "allowed_warning", kind: "five_hour", resetsAt: t0.addingTimeInterval(3600), recorded: t0)
         check(AIUsageReader.claudePlan(sample, now: soon, weeklyReset: nil, fiveHour: exact)?.windows[0].resetsAt == t0.addingTimeInterval(3600)
+              && AIUsageReader.claudePlan(sample, now: soon, weeklyReset: nil, fiveHour: exact)?.windows[0].resetIsLatest == false
               && AIUsageText.label(AIUsageReader.claudePlan(.init(time: t0, values: ["so": 10]), now: soon, weeklyReset: nil, fiveHour: nil)!.windows[0]) == "每周 Opus",
               "AI·用量：撞过 5 小时上限的话用准确的重置时间；Opus 额度单独叫")
         check(AIUsageReader.latestPlanSample(Data(#"{"version":1,"samples":[{"t":1000,"fh":5,"sd":null}]}"#.utf8)) == .init(time: Date(timeIntervalSince1970: 1), values: ["fh": 5])
@@ -417,6 +421,55 @@ enum AISelfTest {
         let chatUsage = AIUsageReader(home: chatOnly, stateURL: nil).read(now: soon, antigravity: nil)
         check(chatUsage.claudePresent && chatUsage.claudeLimit == nil && chatUsage.claudePlan?.windows.count == 2,
               "AI·用量：只用 Claude 应用、没用过 Claude Code，也显示 Claude 的用量")
+
+        // Antigravity 的额度：问它在本机跑的服务（这里换成假的回答）
+        let agHome = root.appendingPathComponent("ag-home", isDirectory: true)
+        let daemon = agHome.appendingPathComponent(".gemini/antigravity/daemon", isDirectory: true)
+        try? fm.createDirectory(at: daemon, withIntermediateDirectories: true)
+        let me = ProcessInfo.processInfo.processIdentifier
+        try? #"{"csrfToken":"old-token","httpPort":40001,"httpsPort":40002,"lsVersion":"1","pid":999999}"#
+            .write(to: daemon.appendingPathComponent("hub_999999.json"), atomically: true, encoding: .utf8)
+        let agState = root.appendingPathComponent("ag-usage.json")
+        let agReader = AIUsageReader(home: agHome, stateURL: agState)
+        check(agReader.liveHub() == nil, "AI·用量：Antigravity 关着（进程已经不在）时不去问")
+        try? #"{"csrfToken":"live-token","httpPort":40011,"httpsPort":40012,"lsVersion":"1","pid":\#(me)}"#
+            .write(to: daemon.appendingPathComponent("hub_\(me).json"), atomically: true, encoding: .utf8)
+        check(agReader.liveHub() == AIUsageReader.AGHub(port: 40011, token: "live-token"), "AI·用量：找到还开着的 Antigravity 的本机服务")
+        let reset1 = "2026-12-09T21:51:41Z", reset2 = "2026-12-08T23:02:11Z"
+        let status = #"{"userStatus":{"email":"x","cascadeModelConfigData":{"clientModelConfigs":["#
+            + #"{"label":"Gemini 4 Neon (High)","quotaInfo":{"remainingFraction":0.2,"resetTime":"\#(reset1)"}},"#
+            + #"{"label":"Orchestrator (Neon)","quotaInfo":{"remainingFraction":0.2,"resetTime":"\#(reset1)"}},"#
+            + #"{"label":"Gemini 4 Carbon (Low)","quotaInfo":{"remainingFraction":0.2,"resetTime":"\#(reset1)"}},"#
+            + #"{"label":"Claude Opus 5.5 (Low)","quotaInfo":{"resetTime":"\#(reset2)"}},"#
+            + #"{"label":"Tab","modelOrAlias":{}}]}}}"#
+        var requests: [URLRequest] = []
+        agReader.agFetch = { request in requests.append(request); return Data(status.utf8) }
+        var agUsage = agReader.read(now: t0, antigravity: nil)
+        let sent = requests.first
+        check(requests.count == 1 && sent?.url?.absoluteString == "http://127.0.0.1:40011/exa.language_server_pb.LanguageServerService/GetUserStatus"
+              && sent?.httpMethod == "POST" && sent?.value(forHTTPHeaderField: "X-Codeium-Csrf-Token") == "live-token",
+              "AI·用量：只问本机 127.0.0.1 上的 Antigravity 服务，带上它自己的访问令牌")
+        let agWindows = agUsage.antigravityPlan?.windows ?? []
+        check(agWindows.map { "\($0.name ?? "") \(Int($0.usedPercent.rounded()))" } == ["Claude 100", "Gemini 80"]
+              && agWindows.map(\.resetsAt) == [AIScanner.isoDate(reset2), AIScanner.isoDate(reset1)]
+              && agUsage.antigravityPlan?.recorded == t0 && !agUsage.isEmpty
+              && AIUsageText.remaining(agWindows, now: t0) == "Claude 还剩 0%，Gemini 还剩 20%",
+              "AI·用量：Antigravity 共用一份额度的模型算一组，用系列名叫（不算 Orchestrator）；用完的那组（不写剩多少）算用了 100%；用得多的排前面：\(agWindows.map { "\($0.name ?? "") \($0.usedPercent)" })")
+        let unused = AIUsageReader.antigravityPlan(.init(pools: [.init(name: "Claude", remaining: 1, resetsAt: t0.addingTimeInterval(5 * 3600))], fetched: t0))
+        check(unused?.windows.first?.resetsAt == nil && unused?.windows.first?.usedPercent == 0,
+              "AI·用量：Antigravity 一点没用的那组不写重置时间（它给的只是从现在算起）")
+        agUsage = agReader.read(now: t0.addingTimeInterval(30), antigravity: nil)
+        agReader.agFetch = { _ in nil }
+        let failed = agReader.read(now: t0.addingTimeInterval(61), antigravity: nil)
+        check(requests.count == 1 && failed.antigravityPlan?.recorded == t0 && AIUsageReader.agPools(from: Data("坏了".utf8)) == nil,
+              "AI·用量：Antigravity 的额度一分钟问一次；问不到时留着上次的数")
+        let cached = AIUsageReader(home: root.appendingPathComponent("nobody"), stateURL: agState).read(now: t0.addingTimeInterval(2 * 3600), antigravity: nil)
+        let afterReset = AIScanner.isoDate(reset2)!.addingTimeInterval(1)
+        check(cached.antigravityPlan?.windows.map { $0.name ?? "" } == ["Claude", "Gemini"] && cached.antigravityPlan?.recorded == t0
+              && cached.antigravityPlan.map { AIUsageText.staleNote($0.recorded, now: t0.addingTimeInterval(2 * 3600)) } == "2 小时前"
+              && cached.antigravityPlan?.windows[0].current(now: afterReset).usedPercent == 0
+              && cached.antigravityPlan.map { AIUsageText.resetLine($0.windows[0], now: afterReset) } == "已重置",
+              "AI·用量：Antigravity 关掉以后（或重新打开浮窗）还显示上次的额度，注明是多久以前的；过了重置时间算从零开始")
 
         // Antigravity：今天的对话数和步数
         func row(_ id: String, _ steps: Int, _ modified: Date, nested: Bool = false) -> AIScanner.AGRow {

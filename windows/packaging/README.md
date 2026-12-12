@@ -1,4 +1,4 @@
-# 浮窗待办 · Windows 试用版 1.5.0
+# 浮窗待办 · Windows 试用版 1.5.1
 
 一直浮在屏幕右上角的待办清单。除了待办，它还把 AI 编程助手（Claude Code、Codex、Antigravity）的对话进度、本机和服务器的资源占用放在同一个小窗里。Mac 版的 Windows 移植，清单的规则和文件格式都一样。
 
@@ -36,7 +36,7 @@
   第一次用要在「设置…」里选服务（Claude / GPT / 兼容接口，比如 DeepSeek、通义千问、Kimi）并填自己的 API Key。
   Key 用 Windows 自带的加密存在本机，只有你的 Windows 账户能解开。
   在国内连 Claude / GPT 一般要开代理（浮窗用的是 Windows 的系统代理设置）。
-- **AI 对话**：浮窗上面一栏列出 Claude Code、Codex、Antigravity 里正在进行的对话（电脑上装了哪个就显示哪个）。这一栏顶上是三个工具的用量：Codex 的 5 小时 / 每周额度用了多少、几点重置；Claude 用了百分之几、几点重置（数是 Claude 应用自己查到存在本机的：它只在你 24 小时内点开过任务栏右下角的 Claude 图标时才每 15 分钟查一次）；撞到上限时写几点恢复；Antigravity 今天的对话数和步数。
+- **AI 对话**：浮窗上面一栏列出 Claude Code、Codex、Antigravity 里正在进行的对话（电脑上装了哪个就显示哪个）。这一栏顶上是三个工具的用量：Codex 的 5 小时 / 每周额度用了多少、几点重置；Claude 用了百分之几、几点重置（数是 Claude 应用自己查到存在本机的：它只在你 24 小时内点开过任务栏右下角的 Claude 图标时才每 15 分钟查一次）；撞到上限时写几点恢复；Antigravity 每组模型（Gemini、Claude）的额度用了多少、几点重置（Antigravity 开着时每分钟问一次它在本机跑的服务；关着时显示上次的数，工具名下面注明是多久以前的），还没问到过时写今天的对话数和步数。
   某个对话一轮做完了（变绿「已结束」）、停下来等你确认（变橙「等你处理」）或者中断了：浮窗边框闪几下、响一声，
   标题栏上出现铃铛和数量，托盘图标上多一个绿点。点那一行就标为已看（桌面版的 Claude / Codex / Antigravity 会切到前面）；「知道了」一次清掉所有提醒。
 - **资源监控**：本机的 CPU、GPU、内存、磁盘，加上你填的服务器的 CPU、内存、磁盘、显卡（怎么填见下面「监控服务器」）。点哪个数就看哪一样：本机列出占得最多的程序，服务器列出哪些用户在用 CPU、内存、显卡（磁盘只看每块盘的容量）；点机器名字看 CPU，再点一下收起。
@@ -79,7 +79,7 @@
 - **待办数据**只存在本机（见下面「数据放在哪」）。
 - **AI 对话进度**来自这些工具保存在本机的状态记录，只读取标题和进行状态，不读对话内容，不修改它们的任何文件：
   `%USERPROFILE%\.claude`、`%USERPROFILE%\.codex`、`%USERPROFILE%\.gemini\antigravity`。
-  用量只从里面挑出额度那几个数，Claude 的百分比读 Claude 应用自己存的 `%APPDATA%\Claude\plan-usage-history.json`；Antigravity 每天的步数起点存在浮窗自己数据文件夹里的 `ai-usage.json`。
+  用量只从里面挑出额度那几个数，Claude 的百分比读 Claude 应用自己存的 `%APPDATA%\Claude\plan-usage-history.json`；Antigravity 的额度是在它开着时，用它自己写在 `%USERPROFILE%\.gemini\antigravity\daemon\` 里的端口和访问令牌问本机 127.0.0.1 上它的服务（只读，不连外网；令牌不存也不显示，回答里的账号信息不用）。Antigravity 每天的步数起点和最近一次的额度存在浮窗自己数据文件夹里的 `ai-usage.json`。
 - **服务器监控**用你自己的 ssh 配置和密钥连接你填写的服务器。
 - **本机的 GPU 和各程序的用量**用 Windows 自带的 PowerShell 读系统的性能计数（只读）；各程序只在你点开本机的详情时才统计。
 - **AI 安排**只在你点「让 AI 安排」时连接你选的 AI 服务。

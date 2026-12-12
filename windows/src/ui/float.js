@@ -479,7 +479,9 @@ function usageHTML(usage) {
     } else {
       body = `<span class="u-text${l.warn ? ' c-orange' : ''}">${esc(l.text)}</span>`;
     }
-    return `<div class="u-line" data-usage="${esc(l.tool)}" title="${esc(l.tip)}"><span class="u-tool tool-${esc(l.tool)}">${esc(l.name)}</span>${body}</div>`;
+    const head = `<span class="u-head"><span class="u-tool tool-${esc(l.tool)}">${esc(l.name)}</span>`
+      + (l.note ? `<span class="u-note">${esc(l.note)}</span>` : '') + '</span>';
+    return `<div class="u-line" data-usage="${esc(l.tool)}" title="${esc(l.tip)}">${head}${body}</div>`;
   });
   return `<div class="ai-usage">${lines.join('')}</div>`;
 }

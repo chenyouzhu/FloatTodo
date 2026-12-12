@@ -491,10 +491,27 @@ async function runUITest(ctx) {
       && fs.existsSync(path.join(ctx.dataDir, 'ai-usage.json')), 'AI 用量：这一栏顶上写着 Antigravity 今天的对话数；步数起点存进浮窗自己的数据文件夹；没装的工具不显示');
     const planFile = planCandidates(aiHome, {})[0];
     fs.mkdirSync(path.dirname(planFile), { recursive: true });
-    fs.writeFileSync(planFile, JSON.stringify({ version: 2, samples: [{ t: Date.now() - 120000, org: 'a', u: { sd: 37 } }] }));
-    const claudeShown = await waitFor(() => js(`(document.querySelector('[data-usage="claude"]')?.textContent || '') === 'Claude每周37%2 分钟前'
+    fs.writeFileSync(planFile, JSON.stringify({ version: 2, samples: [{ t: Date.now() - 3 * 3600000, org: 'a', u: { sd: 37 } }] }));
+    const claudeShown = await waitFor(() => js(`/^Claude3 小时前每周37%最晚 .+ 重置$/.test(document.querySelector('[data-usage="claude"]')?.textContent || '')
       && document.querySelectorAll('[data-usage="claude"] .gauge').length === 2`), 8000);
-    check(claudeShown, `AI 用量：Claude 应用存了用量以后，Claude 那一行显示每周用了百分之几、多久以前查的：${await js(`document.querySelector('[data-usage="claude"]')?.textContent`)}`);
+    check(claudeShown, `AI 用量：Claude 应用存了用量以后，Claude 那一行显示每周用了百分之几、最晚几点重置，工具名下面写多久以前查的：${await js(`document.querySelector('[data-usage="claude"]')?.textContent`)}`);
+    // Antigravity 开着时问它的本机服务要额度（这里是测试自己开的假服务）
+    const agServer = http.createServer((req, res) => {
+      res.writeHead(req.headers['x-codeium-csrf-token'] === 'ui-token' ? 200 : 403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ userStatus: { cascadeModelConfigData: { clientModelConfigs: [
+        { label: 'Gemini 4 Neon (High)', quotaInfo: { remainingFraction: 0.25, resetTime: new Date(Date.now() + 20 * 3600000).toISOString() } },
+        { label: 'Claude Opus 5.5 (Low)', quotaInfo: { remainingFraction: 1, resetTime: new Date(Date.now() + 3600000).toISOString() } },
+      ] } } }));
+    });
+    await new Promise((resolve) => agServer.listen(0, '127.0.0.1', resolve));
+    fs.mkdirSync(path.join(agDir, 'daemon'), { recursive: true });
+    fs.writeFileSync(path.join(agDir, 'daemon', `hub_${process.pid}.json`),
+      JSON.stringify({ csrfToken: 'ui-token', httpPort: agServer.address().port, httpsPort: 1, lsVersion: '1', pid: process.pid }));
+    const agShown = await waitFor(() => js(`(document.querySelector('[data-usage="antigravity"]')?.textContent || '').startsWith('AntigravityGemini75%') && (document.querySelector('[data-usage="antigravity"]')?.textContent || '').endsWith('重置Claude0%')
+      && document.querySelectorAll('[data-usage="antigravity"] .gauge').length === 2
+      && (document.querySelector('[data-usage="antigravity"]')?.title || '').includes('Gemini 还剩 25%')`), 8000);
+    agServer.close();
+    check(agShown, `AI 用量：Antigravity 开着时，那一行换成各组模型的额度：${await js(`document.querySelector('[data-usage="antigravity"]')?.textContent`)}`);
     await click('[data-fold="ai"]');
     check(await waitFor(() => ctx.settings.foldAI === true && js(`!document.querySelector('[data-mon="ai"] .ai-row') && !document.querySelector('.ai-usage') && document.querySelector('[data-fold="ai"]').textContent === 'AI 对话 · 1 个进行中'`)),
       'AI 对话：折叠后只留下没看过的提醒（现在没有），用量也收起来');

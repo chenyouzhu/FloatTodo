@@ -3,10 +3,12 @@
 // - Codex 每一轮都在对话记录里记下 5 小时 / 每周额度用了百分之几、几点重置；
 // - Claude 应用每次查用量都在它自己的文件夹里存一笔百分比（plan-usage-history.json），
 //   撞到上限时对话记录里还有一笔「几点恢复」（由此推出每周几点重置）；
-// - Antigravity 没有额度记录，只数今天的对话和步数。
+// - Antigravity 的额度不存文件：开着的时候问它在本机跑的服务（只连 127.0.0.1，只读），记下最近一次的数；
+//   另外数今天的对话和步数。
 
 const fs = require('fs');
 const path = require('path');
+const http = require('http');
 
 const pad = (n) => String(n).padStart(2, '0');
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
@@ -70,13 +72,22 @@ function age(ms) {
   return `${Math.floor(ms / 86400000)} 天前`;
 }
 
-/** Claude 进度条下面的字：几点重置；不知道几点、或者数已经不新鲜了，就写是多久以前查的。 */
-function claudeReset(w, recorded, now) {
-  if (w.resetsAt != null && w.resetsAt <= now) return '已重置';
+/** Claude、Antigravity 进度条下面的字：几点重置（只知道最晚几点的，写「最晚」）。 */
+function resetLine(w, now) {
+  if (w.resetsAt == null) return '';
+  if (w.resetsAt <= now) return '已重置';
+  return (w.resetIsLatest ? '最晚 ' : '') + when(w.resetsAt, now) + ' 重置';
+}
+
+/** 数不新鲜了（一小时以前的），就在工具名下面写是多久以前的。 */
+function staleNote(recorded, now) {
   const old = now - recorded;
-  if (w.resetsAt == null) return age(old);
-  const text = when(w.resetsAt, now) + ' 重置';
-  return old >= 3600000 ? `${text} · ${age(old)}` : text;
+  return old >= 3600000 ? age(old) : null;
+}
+
+/** 「Gemini 还剩 20%，Claude 还剩 100%」。 */
+function remaining(windows, now) {
+  return windows.map((w) => `${label(w)} 还剩 ${Math.round(100 - currentWindow(w, now).usedPercent)}%`).join('，');
 }
 
 function claudeKind(kind) {
@@ -283,16 +294,18 @@ function claudePlan(sample, now, weeklyReset, fiveHour) {
   const windows = [];
   for (const { key, minutes, name } of PLAN_KEYS) {
     if (typeof sample.values[key] !== 'number') continue;
-    let resetsAt = null;
+    // 窗口在查之前就开始了：最晚查完一个窗口那么久以后重置。
+    // 每周的从撞上限的记录推出准确时间；5 小时的撞过上限才知道准确时间。
+    let resetsAt = sample.time + minutes * 60000;
+    let resetIsLatest = true;
     if (minutes === 10080 && weeklyReset != null) {
       resetsAt = nextWeekly(sample.time, weeklyReset);
-    } else if (minutes === 300) {
-      // 5 小时的窗口在查之前就开始了：最晚查完 5 小时后重置；撞过上限的话知道准确时间
-      const latest = sample.time + 5 * 3600000;
-      if (fiveHour && fiveHour.resetsAt > sample.time && fiveHour.resetsAt <= latest) resetsAt = fiveHour.resetsAt;
-      else if (now >= latest) resetsAt = latest;
+      resetIsLatest = false;
+    } else if (minutes === 300 && fiveHour && fiveHour.resetsAt > sample.time && fiveHour.resetsAt <= resetsAt) {
+      resetsAt = fiveHour.resetsAt;
+      resetIsLatest = false;
     }
-    windows.push({ usedPercent: sample.values[key], minutes, resetsAt, name });
+    windows.push({ usedPercent: sample.values[key], minutes, resetsAt, name, resetIsLatest });
   }
   return windows.length ? { windows: windows.slice(0, 2), recorded: sample.time } : null;
 }
@@ -343,9 +356,90 @@ function readTail(file, size, maxBytes) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Antigravity 的额度：问它在本机跑的服务（只连 127.0.0.1，只读）
+
+const AG_QUOTA_INTERVAL = 60000;
+const AG_PATH = '/exa.language_server_pb.LanguageServerService/GetUserStatus';
+
+/** Antigravity 开着时，它的本机服务把端口和访问令牌写在 ~/.gemini/antigravity/daemon/hub_<pid>.json 里；
+ *  只认进程还在的那个（关掉以后文件会留下）。 */
+function liveHub(home) {
+  const folder = path.join(home, '.gemini', 'antigravity', 'daemon');
+  let names = [];
+  try { names = fs.readdirSync(folder); } catch { return null; }
+  let best = null;
+  for (const name of names) {
+    if (!name.startsWith('hub_') || !name.endsWith('.json')) continue;
+    const file = path.join(folder, name);
+    const s = stamp(file);
+    let object;
+    try { object = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { continue; }
+    if (!s || !object || !(object.pid > 0) || !(object.httpPort > 0) || typeof object.csrfToken !== 'string' || !object.csrfToken) continue;
+    try { process.kill(object.pid, 0); } catch (e) { if (!e || e.code !== 'EPERM') continue; }
+    if (!best || best.modified < s.modified) best = { port: object.httpPort, token: object.csrfToken, modified: s.modified };
+  }
+  return best ? { port: best.port, token: best.token } : null;
+}
+
+/** 发一次请求（最多等 3 秒）；成功返回响应文字，否则 null。 */
+function fetchHub(hub) {
+  return new Promise((resolve) => {
+    const body = JSON.stringify({ metadata: { ideName: 'antigravity', extensionName: 'antigravity', locale: 'zh' } });
+    const request = http.request({
+      host: '127.0.0.1', port: hub.port, path: AG_PATH, method: 'POST', timeout: 3000,
+      headers: { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1', 'X-Codeium-Csrf-Token': hub.token, 'Content-Length': Buffer.byteLength(body) },
+    }, (response) => {
+      const chunks = [];
+      response.on('data', (c) => chunks.push(c));
+      response.on('end', () => resolve(response.statusCode === 200 ? Buffer.concat(chunks).toString('utf8') : null));
+      response.on('error', () => resolve(null));
+    });
+    request.on('timeout', () => request.destroy());
+    request.on('error', () => resolve(null));
+    request.end(body);
+  });
+}
+
+/** 几个模型共用一份额度：剩的比例和重置时间都一样的算一组，用模型的系列名（Gemini、Claude）叫它。
+ *  额度用完时 remainingFraction 是 0，按 protobuf 的规矩不写出来。 */
+function agPools(text) {
+  let object;
+  try { object = JSON.parse(text); } catch { return null; }
+  const configs = object && object.userStatus && object.userStatus.cascadeModelConfigData
+    && object.userStatus.cascadeModelConfigData.clientModelConfigs;
+  if (!Array.isArray(configs)) return null;
+  const groups = new Map();
+  for (const config of configs) {
+    const quota = config && config.quotaInfo;
+    if (!quota || typeof quota !== 'object') continue;
+    const fraction = typeof quota.remainingFraction === 'number' ? quota.remainingFraction : 0;
+    const reset = typeof quota.resetTime === 'string' ? quota.resetTime : '';
+    const key = `${fraction}|${reset}`;
+    if (!groups.has(key)) groups.set(key, { fraction, reset, families: [] });
+    const family = String(config.label || '').split(' ')[0];
+    const group = groups.get(key);
+    if (family && family !== 'Orchestrator' && !group.families.includes(family)) group.families.push(family);
+  }
+  return [...groups.values()].map((g) => ({
+    name: g.families.length ? g.families.join('/') : '模型',
+    remaining: Math.min(1, Math.max(0, g.fraction)),
+    resetsAt: isoDate(g.reset),
+  }));
+}
+
+/** 用得最多的两组。一点没用的那组，Antigravity 给的重置时间只是「从现在算起」，每次问都往后挪，不显示。 */
+function antigravityPlan(quota) {
+  if (!quota || !Array.isArray(quota.pools) || !quota.pools.length) return null;
+  const windows = [...quota.pools].sort((a, b) => a.remaining - b.remaining).slice(0, 2)
+    .map((p) => ({ usedPercent: (1 - p.remaining) * 100, minutes: 0, resetsAt: p.remaining >= 1 ? null : p.resetsAt, name: p.name, resetIsLatest: false }));
+  return { windows, recorded: quota.fetched };
+}
+
 class AIUsageReader {
   /** stateFile：记 Antigravity 每天步数起点的小文件（放在浮窗的数据文件夹里）；null = 不记。 */
-  constructor({ home, env = {}, stateFile = null, chunkSize = 8 * 1024 * 1024 } = {}) {
+  /** agFetch：发给 Antigravity 本机服务的请求（测试时可以换掉）。 */
+  constructor({ home, env = {}, stateFile = null, chunkSize = 8 * 1024 * 1024, agFetch = fetchHub } = {}) {
     this.home = home;
     this.claudeRoot = env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
     this.codexRoot = env.CODEX_HOME || path.join(home, '.codex');
@@ -362,7 +456,11 @@ class AIUsageReader {
     this.lastCodexWalk = -Infinity;
     this.codexCache = new Map();
     // 存在浮窗自己数据文件夹里的小文件：Antigravity 每天的步数起点、Claude 每周几点重置
-    this.state = { antigravity: newCounter(), claudeWeeklyReset: null };
+    this.state = { antigravity: newCounter(), claudeWeeklyReset: null, antigravityQuota: null };
+    this.agFetch = agFetch;
+    this.lastAGFetch = -Infinity;
+    /** 正在问 Antigravity 的那次请求（测试时等它）。 */
+    this.agPending = null;
     this.lastSave = -Infinity;
     if (stateFile) {
       try {
@@ -372,6 +470,8 @@ class AIUsageReader {
           this.state.antigravity = { day: c.day, base: c.base, last: c.last, from: typeof c.from === 'number' ? c.from : null };
         }
         if (saved && typeof saved.claudeWeeklyReset === 'number') this.state.claudeWeeklyReset = saved.claudeWeeklyReset;
+        const q = saved && saved.antigravityQuota;
+        if (q && Array.isArray(q.pools) && typeof q.fetched === 'number') this.state.antigravityQuota = q;
       } catch { /* 没有或者坏了：从头数 */ }
     }
   }
@@ -391,7 +491,7 @@ class AIUsageReader {
 
   /** agRows：AIScanner.antigravityRows()；没有 Antigravity 时是 null。 */
   read(now, agRows) {
-    const usage = { claudePresent: false, claudeLimit: null, claudePlan: null, codex: null, antigravity: null };
+    const usage = { claudePresent: false, claudeLimit: null, claudePlan: null, codex: null, antigravity: null, antigravityPlan: null };
     const projects = fs.existsSync(path.join(this.claudeRoot, 'projects'));
     if (projects) {
       this.scanClaude(now);
@@ -401,6 +501,8 @@ class AIUsageReader {
     usage.claudePresent = projects || usage.claudePlan != null;
     usage.codex = this.scanCodex(now);
     if (agRows) usage.antigravity = this.countAntigravity(agRows, now);
+    this.refreshAntigravityQuota(now);
+    usage.antigravityPlan = antigravityPlan(this.state.antigravityQuota);
     return usage;
   }
 
@@ -442,6 +544,27 @@ class AIUsageReader {
       this.state.claudeWeeklyReset = all.weekly.resetsAt;
       this.saveState(now);
     }
+  }
+
+  // ---- Antigravity 的额度（请求在后台跑，回来以后下一次 read 就用上）
+
+  refreshAntigravityQuota(now) {
+    if (this.agPending || now - this.lastAGFetch < AG_QUOTA_INTERVAL) return;
+    const hub = liveHub(this.home);
+    if (!hub) return;
+    this.lastAGFetch = now;
+    this.agPending = Promise.resolve()
+      .then(() => this.agFetch(hub))
+      .then((text) => {
+        const pools = text ? agPools(text) : null;
+        if (!pools) return;
+        const old = this.state.antigravityQuota;
+        const changed = !old || JSON.stringify(old.pools) !== JSON.stringify(pools);
+        this.state.antigravityQuota = { pools, fetched: now };
+        if (changed || now - this.lastSave >= 600000) this.saveState(now);
+      })
+      .catch(() => {})
+      .finally(() => { this.agPending = null; });
   }
 
   // ---- Claude 应用自己查到的用量
@@ -536,14 +659,22 @@ function usageDemo(now = Date.now(), claudeLimited = false) {
     codex: {
       primary: { usedPercent: 38, minutes: 300, resetsAt: now + 2 * 3600000 + 900000 },
       secondary: { usedPercent: 81, minutes: 10080, resetsAt: now + 3 * 86400000 },
-      recorded: now - 300000,
+      recorded: now - 5 * 3600000 - 300000,
     },
     antigravity: { conversations: 3, steps: 126, stepsSince: null },
+    antigravityPlan: {
+      windows: [
+        { usedPercent: 64, minutes: 0, resetsAt: now + 20 * 3600000, name: 'Gemini', resetIsLatest: false },
+        { usedPercent: 12, minutes: 0, resetsAt: now + 5 * 3600000 + 600000, name: 'Claude', resetIsLatest: false },
+      ],
+      recorded: now - 40000,
+    },
   };
 }
 
 module.exports = {
   AIUsageReader, windowName, when, currentWindow, resetText, claudeKind, claudeText, isActive, antigravityText, moment,
-  label, age, claudeReset, newFound, addQuota, planCandidates, latestPlanSample, nextWeekly, claudePlan,
+  label, age, resetLine, staleNote, remaining, newFound, addQuota, planCandidates, latestPlanSample, nextWeekly, claudePlan,
+  liveHub, fetchHub, agPools, antigravityPlan, AG_PATH,
   newCounter, updateCounter, stepsToday, scanQuota, claudeQuota, codexLimits, usageDemo, dayString,
 };

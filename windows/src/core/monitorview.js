@@ -113,7 +113,7 @@ function aiCounts(rows) {
   };
 }
 
-/** 这一栏顶上的用量：每个工具一行（Claude、Antigravity 是一句话，Codex 是两个小进度条）。 */
+/** 这一栏顶上的用量：每个工具一行，最多两个小进度条（查不到额度时是一句话）；数不新鲜了，工具名下面写多久以前。 */
 function aiUsage(usage, now) {
   if (!usage) return null;
   const lines = [];
@@ -128,8 +128,8 @@ function aiUsage(usage, now) {
     const plan = usage.claudePlan;
     if (!c.warn && plan) {
       lines.push({
-        tool: 'claude', name: toolName('claude'),
-        gauges: [plan.windows[0], plan.windows[1]].map((w) => w && gauge(w, usageText.claudeReset(w, plan.recorded, now))),
+        tool: 'claude', name: toolName('claude'), note: usageText.staleNote(plan.recorded, now),
+        gauges: [plan.windows[0], plan.windows[1]].map((w) => w && gauge(w, usageText.resetLine(w, now))),
         tip: `Claude 应用在 ${usageText.moment(plan.recorded)} 查到的用量。它只在你 24 小时内点开过任务栏右下角的 Claude 图标时，才每 15 分钟自己查一次；点一下那个图标就会更新`,
       });
     } else {
@@ -143,14 +143,22 @@ function aiUsage(usage, now) {
   if (usage.codex) {
     const gauges = [usage.codex.primary, usage.codex.secondary].map((w) => w && gauge(w, usageText.resetText(w, now)));
     lines.push({
-      tool: 'codex', name: toolName('codex'), gauges,
+      tool: 'codex', name: toolName('codex'), gauges, note: usageText.staleNote(usage.codex.recorded, now),
       tip: `Codex 上次在这台电脑上运行时（${usageText.moment(usage.codex.recorded)}）记下的数；在别的电脑上用掉的，要等这台再用一次才更新`,
     });
   }
-  if (usage.antigravity) {
+  const ag = usage.antigravityPlan;
+  if (ag) {
+    lines.push({
+      tool: 'antigravity', name: toolName('antigravity'), note: usageText.staleNote(ag.recorded, now),
+      gauges: [ag.windows[0], ag.windows[1]].map((w) => w && gauge(w, usageText.resetLine(w, now))),
+      tip: `Antigravity 在 ${usageText.moment(ag.recorded)} 告诉浮窗的额度：${usageText.remaining(ag.windows, now)}。它开着时每分钟更新一次`
+        + (usage.antigravity ? `；${usageText.antigravityText(usage.antigravity)}` : ''),
+    });
+  } else if (usage.antigravity) {
     lines.push({
       tool: 'antigravity', name: toolName('antigravity'), text: usageText.antigravityText(usage.antigravity), warn: false,
-      tip: '今天动过的 Antigravity 对话和走的步数（Antigravity 不在本机记额度）',
+      tip: '今天动过的 Antigravity 对话和走的步数。额度要等 Antigravity 开着时才问得到',
     });
   }
   return lines.length ? { lines } : null;

@@ -5,7 +5,8 @@ import SwiftUI
 // - Codex 每一轮都在对话记录里记下 5 小时 / 每周额度用了百分之几、几点重置；
 // - Claude 应用每次查用量都在它自己的文件夹里存一笔百分比（plan-usage-history.json），
 //   撞到上限时对话记录里还有一笔「几点恢复」（由此推出每周几点重置）；
-// - Antigravity 没有额度记录，只数今天的对话和步数。
+// - Antigravity 的额度不存文件：开着的时候问它在本机跑的服务（只连 127.0.0.1，只读），记下最近一次的数；
+//   另外数今天的对话和步数。
 
 // MARK: - 数据
 
@@ -15,8 +16,10 @@ struct AIUsage: Equatable {
         var usedPercent: Double
         var minutes: Int
         var resetsAt: Date?
-        /// 不按时长叫的额度（「每周 Opus」）。
+        /// 不按时长叫的额度（「每周 Opus」「Gemini」）。
         var name: String? = nil
+        /// resetsAt 只是「最晚」几点重置（不知道准确时间）。
+        var resetIsLatest = false
 
         /// 过了重置时间，就是从零开始。
         func current(now: Date) -> Window {
@@ -49,10 +52,10 @@ struct AIUsage: Equatable {
         }
     }
 
-    /// Claude 应用自己查到的用量：每个额度用了百分之几。
-    struct ClaudePlan: Equatable {
+    /// 某个工具查到的额度：每个额度用了百分之几（最多两个）。
+    struct Snapshot: Equatable {
         var windows: [Window]
-        /// Claude 应用是什么时候查的。
+        /// 是什么时候查的。
         var recorded: Date
     }
 
@@ -68,11 +71,13 @@ struct AIUsage: Equatable {
     /// 最近一次撞到上限的记录（可能早就恢复了，显示时再判断）。
     var claudeLimit: ClaudeLimit?
     /// Claude 应用最近一次查到的用量；它没存过就是 nil。
-    var claudePlan: ClaudePlan?
+    var claudePlan: Snapshot?
     var codex: Codex?
     var antigravity: Antigravity?
+    /// Antigravity 最近一次告诉浮窗的额度（它没开过就是 nil）。
+    var antigravityPlan: Snapshot?
 
-    var isEmpty: Bool { !claudePresent && codex == nil && antigravity == nil }
+    var isEmpty: Bool { !claudePresent && codex == nil && antigravity == nil && antigravityPlan == nil }
 }
 
 // MARK: - 文字
@@ -119,13 +124,25 @@ enum AIUsageText {
         return "\(Int(seconds / 86400)) 天前"
     }
 
-    /// Claude 进度条下面的字：几点重置；不知道几点、或者数已经不新鲜了，就写是多久以前查的。
-    static func claudeReset(_ window: AIUsage.Window, recorded: Date, now: Date, calendar: Calendar = .current) -> String {
-        if let resetsAt = window.resetsAt, resetsAt <= now { return "已重置" }
+    /// Claude、Antigravity 进度条下面的字：几点重置（只知道最晚几点的，写「最晚」）。
+    static func resetLine(_ window: AIUsage.Window, now: Date, calendar: Calendar = .current) -> String {
+        guard let resetsAt = window.resetsAt else { return "" }
+        if resetsAt <= now { return "已重置" }
+        return (window.resetIsLatest ? "最晚 " : "") + when(resetsAt, now: now, calendar: calendar) + " 重置"
+    }
+
+    /// 数不新鲜了（一小时以前的），就在工具名下面写是多久以前的。
+    static func staleNote(_ recorded: Date, now: Date) -> String? {
         let old = now.timeIntervalSince(recorded)
-        guard let resetsAt = window.resetsAt else { return age(old) }
-        let text = when(resetsAt, now: now, calendar: calendar) + " 重置"
-        return old >= 3600 ? text + " · " + age(old) : text
+        return old >= 3600 ? age(old) : nil
+    }
+
+    /// 「Gemini 还剩 20%，Claude 还剩 100%」。
+    static func remaining(_ windows: [AIUsage.Window], now: Date) -> String {
+        windows.map { w in
+            let left = 100 - w.current(now: now).usedPercent
+            return "\(label(w)) 还剩 \(Int(left.rounded()))%"
+        }.joined(separator: "，")
     }
 
     static func claudeKind(_ kind: String) -> String {
@@ -214,6 +231,19 @@ final class AIUsageReader {
     struct State: Codable, Equatable {
         var antigravity = AGDayCounter()
         var claudeWeeklyReset: Date?
+        var antigravityQuota: AGQuota?
+    }
+
+    /// Antigravity 的一组额度（几个模型共用一份）。
+    struct AGPool: Codable, Equatable {
+        var name: String
+        var remaining: Double
+        var resetsAt: Date?
+    }
+
+    struct AGQuota: Codable, Equatable {
+        var pools: [AGPool]
+        var fetched: Date
     }
 
     private(set) var state = State()
@@ -233,10 +263,12 @@ final class AIUsageReader {
             scanClaude(now: now)
             usage.claudeLimit = claudeLatest
         }
-        usage.claudePlan = readClaudePlan(now: now)
+        usage.claudePlan = readSnapshot(now: now)
         usage.claudePresent = projects || usage.claudePlan != nil
         usage.codex = scanCodex(now: now)
         if let rows { usage.antigravity = countAntigravity(rows, now: now) }
+        refreshAntigravityQuota(now: now)
+        usage.antigravityPlan = Self.antigravityPlan(state.antigravityQuota)
         return usage
     }
 
@@ -383,7 +415,7 @@ final class AIUsageReader {
     private var planStamp: FileStamp?
     private var planSample: PlanSample?
 
-    func readClaudePlan(now: Date) -> AIUsage.ClaudePlan? {
+    func readSnapshot(now: Date) -> AIUsage.Snapshot? {
         let stamp = FileStamp(planURL)
         if stamp != planStamp {
             planStamp = stamp
@@ -412,29 +444,127 @@ final class AIUsageReader {
         return best
     }
 
-    static func claudePlan(_ sample: PlanSample, now: Date, weeklyReset: Date?, fiveHour: AIUsage.ClaudeLimit?) -> AIUsage.ClaudePlan? {
+    static func claudePlan(_ sample: PlanSample, now: Date, weeklyReset: Date?, fiveHour: AIUsage.ClaudeLimit?) -> AIUsage.Snapshot? {
         var windows: [AIUsage.Window] = []
         for (key, minutes, name) in planKeys {
             guard let used = sample.values[key] else { continue }
-            var resets: Date?
+            // 窗口在查之前就开始了：最晚查完一个窗口那么久以后重置。
+            // 每周的从撞上限的记录推出准确时间；5 小时的撞过上限才知道准确时间。
+            var resets = sample.time.addingTimeInterval(TimeInterval(minutes * 60))
+            var isLatest = true
             if minutes == 10080, let weeklyReset {
                 resets = nextWeekly(after: sample.time, anchor: weeklyReset)
-            } else if minutes == 300 {
-                // 5 小时的窗口在查之前就开始了：最晚查完 5 小时后重置；撞过上限的话知道准确时间
-                let latest = sample.time.addingTimeInterval(5 * 3600)
-                if let exact = fiveHour?.resetsAt, exact > sample.time, exact <= latest { resets = exact }
-                else if now >= latest { resets = latest }
+                isLatest = false
+            } else if minutes == 300, let exact = fiveHour?.resetsAt, exact > sample.time, exact <= resets {
+                resets = exact
+                isLatest = false
             }
-            windows.append(AIUsage.Window(usedPercent: used, minutes: minutes, resetsAt: resets, name: name))
+            windows.append(AIUsage.Window(usedPercent: used, minutes: minutes, resetsAt: resets, name: name, resetIsLatest: isLatest))
         }
         guard !windows.isEmpty else { return nil }
-        return AIUsage.ClaudePlan(windows: Array(windows.prefix(2)), recorded: sample.time)
+        return AIUsage.Snapshot(windows: Array(windows.prefix(2)), recorded: sample.time)
     }
 
     /// 每周额度每 7 天在同一时间重置：从记下的某一次重置时间，推出 date 之后的下一次。
     static func nextWeekly(after date: Date, anchor: Date) -> Date {
         let week: TimeInterval = 7 * 86400
         return anchor.addingTimeInterval((floor(date.timeIntervalSince(anchor) / week) + 1) * week)
+    }
+
+    // MARK: Antigravity 的额度：问它在本机跑的服务（只连 127.0.0.1，只读）
+
+    static let agQuotaInterval: TimeInterval = 60
+    private var lastAGFetch = Date.distantPast
+    /// 发请求（测试时换成假的）：成功返回响应内容。
+    var agFetch: (URLRequest) -> Data? = AIUsageReader.fetch
+
+    struct AGHub: Equatable {
+        var port: Int
+        var token: String
+    }
+
+    /// Antigravity 开着时，它的本机服务把端口和访问令牌写在 ~/.gemini/antigravity/daemon/hub_<pid>.json 里；
+    /// 只认进程还在的那个（关掉以后文件会留下）。
+    func liveHub() -> AGHub? {
+        let folder = home.appendingPathComponent(".gemini/antigravity/daemon", isDirectory: true)
+        var best: (hub: AGHub, modified: Date)?
+        for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasPrefix("hub_") && name.hasSuffix(".json") {
+            let url = folder.appendingPathComponent(name)
+            guard let stamp = FileStamp(url), let data = try? Data(contentsOf: url),
+                  let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let pid = (object["pid"] as? NSNumber)?.int32Value, pid > 0,
+                  let port = (object["httpPort"] as? NSNumber)?.intValue, port > 0,
+                  let token = object["csrfToken"] as? String, !token.isEmpty,
+                  kill(pid, 0) == 0 || errno == EPERM else { continue }
+            if best.map({ $0.modified < stamp.modified }) ?? true { best = (AGHub(port: port, token: token), stamp.modified) }
+        }
+        return best?.hub
+    }
+
+    func refreshAntigravityQuota(now: Date) {
+        guard now.timeIntervalSince(lastAGFetch) >= Self.agQuotaInterval, let hub = liveHub(),
+              let url = URL(string: "http://127.0.0.1:\(hub.port)/exa.language_server_pb.LanguageServerService/GetUserStatus") else { return }
+        lastAGFetch = now
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
+        request.setValue(hub.token, forHTTPHeaderField: "X-Codeium-Csrf-Token")
+        request.httpBody = Data(#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"zh"}}"#.utf8)
+        guard let data = agFetch(request), let pools = Self.agPools(from: data) else { return }
+        let changed = state.antigravityQuota?.pools != pools
+        state.antigravityQuota = AGQuota(pools: pools, fetched: now)
+        if changed || now.timeIntervalSince(lastSave) >= 600 { saveState(now: now) }
+    }
+
+    /// 在后台队列上同步地发一次请求（最多等 4 秒）。
+    static func fetch(_ request: URLRequest) -> Data? {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.connectionProxyDictionary = [:]   // 本机地址不走代理
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+        let done = DispatchSemaphore(value: 0)
+        final class Box: @unchecked Sendable { var data: Data? }
+        let box = Box()
+        session.dataTask(with: request) { data, response, _ in
+            if (response as? HTTPURLResponse)?.statusCode == 200 { box.data = data }
+            done.signal()
+        }.resume()
+        _ = done.wait(timeout: .now() + 4)
+        return box.data
+    }
+
+    /// 几个模型共用一份额度：剩的比例和重置时间都一样的算一组，用模型的系列名（Gemini、Claude）叫它。
+    /// 额度用完时 remainingFraction 是 0，按 protobuf 的规矩不写出来。
+    static func agPools(from data: Data) -> [AGPool]? {
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let status = object["userStatus"] as? [String: Any],
+              let models = status["cascadeModelConfigData"] as? [String: Any],
+              let configs = models["clientModelConfigs"] as? [[String: Any]] else { return nil }
+        struct Key: Hashable { var remaining: Double; var reset: String }
+        var order: [Key] = []
+        var families: [Key: [String]] = [:]
+        for config in configs {
+            guard let quota = config["quotaInfo"] as? [String: Any] else { continue }
+            let key = Key(remaining: (quota["remainingFraction"] as? NSNumber)?.doubleValue ?? 0, reset: quota["resetTime"] as? String ?? "")
+            if families[key] == nil { order.append(key); families[key] = [] }
+            let family = (config["label"] as? String ?? "").split(separator: " ").first.map(String.init) ?? ""
+            if !family.isEmpty, family != "Orchestrator", families[key]?.contains(family) == false { families[key]?.append(family) }
+        }
+        return order.map { key in
+            let names = families[key] ?? []
+            return AGPool(name: names.isEmpty ? "模型" : names.joined(separator: "/"), remaining: min(1, max(0, key.remaining)),
+                          resetsAt: AIScanner.isoDate(key.reset))
+        }
+    }
+
+    /// 用得最多的两组。一点没用的那组，Antigravity 给的重置时间只是「从现在算起」，每次问都往后挪，不显示。
+    static func antigravityPlan(_ quota: AGQuota?) -> AIUsage.Snapshot? {
+        guard let quota, !quota.pools.isEmpty else { return nil }
+        let windows = quota.pools.sorted { $0.remaining < $1.remaining }.prefix(2).map {
+            AIUsage.Window(usedPercent: (1 - $0.remaining) * 100, minutes: 0, resetsAt: $0.remaining >= 1 ? nil : $0.resetsAt, name: $0.name)
+        }
+        return AIUsage.Snapshot(windows: Array(windows), recorded: quota.fetched)
     }
 
     // MARK: Codex：最近写过的对话记录里，最后一条带额度的 token_count
@@ -532,10 +662,10 @@ struct AIUsageView: View {
             if usage.claudePresent {
                 let claude = AIUsageText.claude(usage.claudeLimit, now: now)
                 if !claude.warn, let plan = usage.claudePlan {
-                    line(.claude) {
+                    line(.claude, note: AIUsageText.staleNote(plan.recorded, now: now)) {
                         HStack(alignment: .top, spacing: 12) {
-                            gauge(plan.windows.first, recorded: plan.recorded)
-                            gauge(plan.windows.dropFirst().first, recorded: plan.recorded)
+                            gauge(plan.windows.first, resetLine: true)
+                            gauge(plan.windows.dropFirst().first, resetLine: true)
                         }
                     }
                     .help("Claude 应用在 \(AIUsageText.moment(plan.recorded)) 查到的用量。它只在你 24 小时内点开过菜单栏里的 Claude 图标时，才每 15 分钟自己查一次；点一下那个图标就会更新")
@@ -552,7 +682,7 @@ struct AIUsageView: View {
                 }
             }
             if let codex = usage.codex {
-                line(.codex) {
+                line(.codex, note: AIUsageText.staleNote(codex.recorded, now: now)) {
                     HStack(alignment: .top, spacing: 12) {
                         gauge(codex.primary)
                         gauge(codex.secondary)
@@ -560,13 +690,22 @@ struct AIUsageView: View {
                 }
                 .help("Codex 上次在这台电脑上运行时（\(AIUsageText.moment(codex.recorded))）记下的数；在别的电脑上用掉的，要等这台再用一次才更新")
             }
-            if let antigravity = usage.antigravity {
+            if let plan = usage.antigravityPlan {
+                line(.antigravity, note: AIUsageText.staleNote(plan.recorded, now: now)) {
+                    HStack(alignment: .top, spacing: 12) {
+                        gauge(plan.windows.first, resetLine: true)
+                        gauge(plan.windows.dropFirst().first, resetLine: true)
+                    }
+                }
+                .help("Antigravity 在 \(AIUsageText.moment(plan.recorded)) 告诉浮窗的额度：\(AIUsageText.remaining(plan.windows, now: now))。它开着时每分钟更新一次"
+                      + (usage.antigravity.map { "；" + AIUsageText.antigravity($0) } ?? ""))
+            } else if let antigravity = usage.antigravity {
                 line(.antigravity) {
                     Text(AIUsageText.antigravity(antigravity))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                .help("今天动过的 Antigravity 对话和走的步数（Antigravity 不在本机记额度）")
+                .help("今天动过的 Antigravity 对话和走的步数。额度要等 Antigravity 开着时才问得到")
             }
         }
         .font(.system(size: 10, weight: .medium).monospacedDigit())
@@ -575,13 +714,21 @@ struct AIUsageView: View {
         .padding(.bottom, 6)
     }
 
-    private func line<Content: View>(_ tool: AITool, @ViewBuilder content: () -> Content) -> some View {
+    private func line<Content: View>(_ tool: AITool, note: String? = nil, @ViewBuilder content: () -> Content) -> some View {
         HStack(alignment: .top, spacing: 6) {
-            Text(tool.displayName)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(tool.tint)
-                .lineLimit(1)
-                .frame(width: 68, alignment: .leading)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(tool.displayName)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(tool.tint)
+                    .lineLimit(1)
+                if let note {
+                    Text(note)
+                        .font(.system(size: 9, weight: .regular).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+            .frame(width: 68, alignment: .leading)
             content()
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 1)
@@ -590,12 +737,12 @@ struct AIUsageView: View {
     }
 
     @ViewBuilder
-    private func gauge(_ window: AIUsage.Window?, recorded: Date? = nil) -> some View {
+    private func gauge(_ window: AIUsage.Window?, resetLine: Bool = false) -> some View {
         if let window {
             let shown = window.current(now: now)
             VStack(alignment: .leading, spacing: 2) {
                 MiniGauge(label: AIUsageText.label(shown), value: shown.fraction)
-                Text(recorded.map { AIUsageText.claudeReset(window, recorded: $0, now: now) } ?? AIUsageText.reset(window, now: now))
+                Text(resetLine ? AIUsageText.resetLine(window, now: now) : AIUsageText.reset(window, now: now))
                     .font(.system(size: 9, weight: .regular).monospacedDigit())
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
@@ -616,12 +763,15 @@ extension AIUsage {
             claudeLimit: claudeLimited
                 ? ClaudeLimit(status: "rejected", kind: "seven_day", resetsAt: now.addingTimeInterval(2 * 86400 + 3600), recorded: now.addingTimeInterval(-600))
                 : nil,
-            claudePlan: ClaudePlan(windows: [Window(usedPercent: 22, minutes: 300, resetsAt: now.addingTimeInterval(3 * 3600 + 1200)),
+            claudePlan: Snapshot(windows: [Window(usedPercent: 22, minutes: 300, resetsAt: now.addingTimeInterval(3 * 3600 + 1200)),
                                              Window(usedPercent: 46, minutes: 10080, resetsAt: now.addingTimeInterval(4 * 86400 + 5 * 3600))],
                                    recorded: now.addingTimeInterval(-420)),
             codex: Codex(primary: Window(usedPercent: 38, minutes: 300, resetsAt: now.addingTimeInterval(2 * 3600 + 900)),
                          secondary: Window(usedPercent: 81, minutes: 10080, resetsAt: now.addingTimeInterval(3 * 86400)),
-                         recorded: now.addingTimeInterval(-300)),
-            antigravity: Antigravity(conversations: 3, steps: 126))
+                         recorded: now.addingTimeInterval(-5 * 3600 - 300)),
+            antigravity: Antigravity(conversations: 3, steps: 126),
+            antigravityPlan: Snapshot(windows: [Window(usedPercent: 64, minutes: 0, resetsAt: now.addingTimeInterval(20 * 3600), name: "Gemini"),
+                                                Window(usedPercent: 12, minutes: 0, resetsAt: now.addingTimeInterval(5 * 3600 + 600), name: "Claude")],
+                                      recorded: now.addingTimeInterval(-40)))
     }
 }

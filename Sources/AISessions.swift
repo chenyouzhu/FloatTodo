@@ -938,10 +938,17 @@ final class AIMonitor: ObservableObject {
         print("usage: claude present=\(usage.claudePresent) limit=\(usage.claudeLimit.map { "\($0.status) \($0.kind) resets \(AIUsageText.moment($0.resetsAt)) recorded \(AIUsageText.moment($0.recorded))" } ?? "-") → \(AIUsageText.claude(usage.claudeLimit, now: now).text)")
         if let plan = usage.claudePlan {
             for window in plan.windows {
-                print("  claude plan \(AIUsageText.label(window)) \(window.current(now: now).usedPercent)% \(AIUsageText.claudeReset(window, recorded: plan.recorded, now: now))  (recorded \(AIUsageText.moment(plan.recorded)))")
+                print("  claude plan \(AIUsageText.label(window)) \(window.current(now: now).usedPercent)% \(AIUsageText.resetLine(window, now: now))  (recorded \(AIUsageText.moment(plan.recorded)))")
             }
         } else {
             print("  claude plan: -")
+        }
+        if let plan = usage.antigravityPlan {
+            for window in plan.windows {
+                print("  antigravity quota \(AIUsageText.label(window)) used \(String(format: "%.1f", window.current(now: now).usedPercent))% \(AIUsageText.resetLine(window, now: now))  (fetched \(AIUsageText.moment(plan.recorded)))")
+            }
+        } else {
+            print("  antigravity quota: -")
         }
         if let codex = usage.codex {
             for window in [codex.primary, codex.secondary].compactMap({ $0 }) {
